@@ -12,23 +12,23 @@ dashboards:
 # add-ons
 resources:
   # auto-entities
-  - url: /hacsfiles/lovelace-auto-entities/auto-entities.js
+  - url: /local/community/lovelace-auto-entities/auto-entities.js
     type: module              
   # battery-state-card
-  - url: /hacsfiles/battery-state-card/battery-state-card.js
+  - url: /local/community/battery-state-card/battery-state-card.js
     type: module
   # button-card
-  - url: /hacsfiles/button-card/button-card.js
+  - url: /local/community/button-card/button-card.js
     type: module
   # mini-graph-card
-  - url: /hacsfiles/mini-graph-card/mini-graph-card-bundle.js
+  - url: /local/community/mini-graph-card/mini-graph-card-bundle.js
     type: module
   # mini media player
-  - url: /hacsfiles/mini-media-player/mini-media-player-bundle.js
+  - url: /local/community/mini-media-player/mini-media-player-bundle.js
     type: module
   # slider-entity-row
-  - url: /hacsfiles/lovelace-slider-entity-row/slider-entity-row.js
+  - url: /local/community/lovelace-slider-entity-row/slider-entity-row.js
     type: module
   # stack-in-card
-  - url: /hacsfiles/stack-in-card/stack-in-card.js
+  - url: /local/community/stack-in-card/stack-in-card.js
     type: module
