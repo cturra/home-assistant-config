@@ -29,7 +29,7 @@ api:
 
 ota:
   - platform: esphome
-    password: !secret pxy_familyroom_ble_ota
+    encryption:
 
 mdns:
   disabled: false

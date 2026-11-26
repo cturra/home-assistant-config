@@ -21,7 +21,7 @@ api:
 ota:
   - platform: esphome
     id: irb_office_ota
-    password: !secret irb_office_ota_passwd
+    encryption: 
 
 wifi:
   ssid: !secret wifi_ssid
