@@ -277,9 +277,9 @@ get_overlay_text:
   fields:
     group:
       name: Group
-      description: "Which overlay group to read. The default 0 matches the services that set them."
-      example: 0
-      default: 0
+      description: "Which overlay group to read. The default 1 matches the setting services and the Custom Title Overlay switch."
+      example: 1
+      default: 1
       selector:
         number:
           mode: box
@@ -645,6 +645,11 @@ set_privacy_masking:
     everything else. This is the masking configured under Privacy Masking on the
     camera, and it is not the same as Privacy Mode, which physically covers the
     lens.
+
+    The mask has to exist on the camera already: this shows and hides one you
+    have drawn, and cannot create one. Older firmware keeps these in a different
+    table from newer firmware, and the index counts the masks you drew in either
+    case, so index 0 is the first one.
   target:
     entity:
       integration: dahua
@@ -784,10 +789,11 @@ set_time:
 set_ntp_server:
   name: Set NTP Server
   description: >-
-    Points the device's clock at an NTP server and enables NTP. Refused on a
-    device that has no NTP server setting, which includes some doorbells, and
-    on those use Set Device Clock instead. This sets the whole device, not one
-    channel.
+    Points the device's clock at an NTP server and enables NTP. A device
+    that has never had one is given the setting rather than refused, which is
+    how a doorbell gets NTP at all. Refused, and said so, where the device
+    will not take it: use Set Device Clock on those. This sets the whole
+    device, not one channel.
   target:
     entity:
       integration: dahua

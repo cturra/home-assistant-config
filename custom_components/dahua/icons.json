@@ -1,5 +1,13 @@
 {
     "entity": {
+        "time": {
+            "profile_day_start": {
+                "default": "mdi:weather-sunset-up"
+            },
+            "profile_night_start": {
+                "default": "mdi:weather-sunset-down"
+            }
+        },
         "binary_sensor": {
             "audio_anomaly": {
                 "default": "mdi:volume-high"
@@ -23,16 +31,34 @@
             }
         },
         "select": {
+            "encode_audio_source": {
+                "default": "mdi:audio-input-rca"
+            },
             "day_night_mode": {
                 "default": "mdi:theme-light-dark"
             },
+            "exposure_anti_flicker": {
+                "default": "mdi:flash"
+            },
             "lighting_scheme": {
                 "default": "mdi:lightbulb-auto"
+            },
+            "image_wide_dynamic_range": {
+                "default": "mdi:contrast-box"
+            },
+            "image_exposure_mode": {
+                "default": "mdi:camera-iris"
+            },
+            "profile_management": {
+                "default": "mdi:theme-light-dark"
             }
         },
         "sensor": {
             "license_plate": {
                 "default": "mdi:car-back"
+            },
+            "last_recognized_face": {
+                "default": "mdi:face-recognition"
             },
             "memory_used": {
                 "default": "mdi:memory"
@@ -44,7 +70,32 @@
                 "default": "mdi:theme-light-dark"
             }
         },
+        "number": {
+            "exposure_compensation": {
+                "default": "mdi:camera-iris"
+            },
+            "microphone_volume": {
+                "default": "mdi:microphone"
+            },
+            "speaker_volume": {
+                "default": "mdi:volume-high"
+            }
+        },
+        "text": {
+            "channel_title": {
+                "default": "mdi:format-title"
+            },
+            "custom_title": {
+                "default": "mdi:text-box-outline"
+            }
+        },
         "switch": {
+            "noise_filter": {
+                "default": "mdi:filter"
+            },
+            "encode_audio": {
+                "default": "mdi:volume-high"
+            },
             "alarm": {
                 "default": "mdi:bullhorn"
             },
@@ -68,6 +119,15 @@
             },
             "privacy_mode": {
                 "default": "mdi:shield-lock"
+            },
+            "timestamp_overlay": {
+                "default": "mdi:clock-outline"
+            },
+            "channel_title_overlay": {
+                "default": "mdi:format-title"
+            },
+            "custom_title_overlay": {
+                "default": "mdi:text-box-outline"
             },
             "siren": {
                 "default": "mdi:bullhorn"

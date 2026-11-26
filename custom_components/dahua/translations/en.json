@@ -108,6 +108,7 @@
             "user": {
                 "data": {
                     "auto_detect_channel": "Auto-detect channel index (disable if HTTP snapshot at channel=0 works but RTSP only streams on channel=1)",
+                    "snapshot_channel_from_zero": "Number stills from zero (tick only if snapshot.cgi?channel=0 shows the FIRST camera and channel=1 shows the SECOND; leave off if both show the first camera)",
                     "use_rpc2": "Read configuration over one RPC2 session per device (fewer logins in the device's log; leave off if unsure)",
                     "poll_video_motion": "Poll ordinary motion state when the recorder does not push VideoMotion events (one request per recorder)",
                     "events": "Events to subscribe to",
@@ -141,6 +142,8 @@
                             "select": "Select enabled",
                             "sensor": "Sensor enabled",
                             "switch": "Switch enabled",
+                            "time": "Time enabled",
+                            "text": "Text enabled",
                             "update": "Update enabled"
                         }
                     }
@@ -149,6 +152,22 @@
         }
     },
     "entity": {
+        "text": {
+            "channel_title": {
+                "name": "Channel Title"
+            },
+            "custom_title": {
+                "name": "Custom Title"
+            }
+        },
+        "time": {
+            "profile_day_start": {
+                "name": "Profile day start"
+            },
+            "profile_night_start": {
+                "name": "Profile night start"
+            }
+        },
         "binary_sensor": {
             "alarm_local": {
                 "name": "Alarm Local"
@@ -326,20 +345,32 @@
             }
         },
         "number": {
+            "microphone_volume": {
+                "name": "Microphone volume"
+            },
+            "speaker_volume": {
+                "name": "Speaker volume"
+            },
             "image_brightness": {
-                "name": "Brightness"
+                "name": "Image brightness"
             },
             "image_contrast": {
-                "name": "Contrast"
+                "name": "Image contrast"
             },
             "image_saturation": {
-                "name": "Saturation"
+                "name": "Image saturation"
             },
             "image_hue": {
-                "name": "Hue"
+                "name": "Image hue"
             },
             "image_gamma": {
-                "name": "Gamma"
+                "name": "Image gamma"
+            },
+            "image_chroma_suppress": {
+                "name": "Image chroma suppress"
+            },
+            "exposure_compensation": {
+                "name": "Image exposure compensation"
             },
             "vth_ring_volume": {
                 "name": "Door station ring volume"
@@ -364,6 +395,9 @@
             }
         },
         "select": {
+            "encode_audio_source": {
+                "name": "{format_type} format {format_index} audio source"
+            },
             "security_light": {
                 "name": "Security Light"
             },
@@ -373,11 +407,34 @@
             "day_night_mode": {
                 "name": "Day/Night Mode"
             },
+            "exposure_anti_flicker": {
+                "name": "Image exposure anti-flicker",
+                "state": {
+                    "outdoor": "Outdoor",
+                    "50_hz": "50 Hz",
+                    "60_hz": "60 Hz"
+                }
+            },
             "video_color_style": {
-                "name": "Video Color Style"
+                "name": "Image color style"
+            },
+            "image_wide_dynamic_range": {
+                "name": "Image wide dynamic range"
+            },
+            "profile_management": {
+                "name": "Profile management",
+                "state": {
+                    "normal": "Normal",
+                    "full_time_day": "Full time day",
+                    "full_time_night": "Full time night",
+                    "schedule": "Schedule"
+                }
+            },
+            "image_exposure_mode": {
+                "name": "Image exposure mode"
             },
             "image_rotation": {
-                "name": "Image Rotation"
+                "name": "Image rotation"
             },
             "smart_motion_sensitivity": {
                 "name": "Smart Motion Sensitivity"
@@ -426,9 +483,18 @@
             },
             "license_plate": {
                 "name": "License Plate"
+            },
+            "last_recognized_face": {
+                "name": "Last recognized face"
             }
         },
         "switch": {
+            "noise_filter": {
+                "name": "Noise filter"
+            },
+            "encode_audio": {
+                "name": "{format_type} format {format_index} audio"
+            },
             "motion_detection": {
                 "name": "Motion Detection"
             },
@@ -454,7 +520,16 @@
                 "name": "Privacy Mode"
             },
             "mirror": {
-                "name": "Mirror"
+                "name": "Image mirror"
+            },
+            "timestamp_overlay": {
+                "name": "Timestamp Overlay"
+            },
+            "channel_title_overlay": {
+                "name": "Channel Title Overlay"
+            },
+            "custom_title_overlay": {
+                "name": "Custom Title Overlay"
             },
             "siren": {
                 "name": "Siren"
@@ -473,8 +548,20 @@
         }
     },
     "exceptions": {
+        "profile_schedule_requires_schedule_mode": {
+            "message": "Requires Schedule mode"
+        },
+        "profile_schedule_unavailable": {
+            "message": "The camera did not report a usable Profile Schedule."
+        },
+        "profile_schedule_write_failed": {
+            "message": "Could not change Profile Schedule: {reason}"
+        },
         "image_rotation_unsupported": {
             "message": "Image rotation cannot be changed because Rotate90 is unsupported or unknown."
+        },
+        "profile_management_write_failed": {
+            "message": "Could not change Profile Management: {reason}"
         },
         "lighting_scheme_held_by_illuminator": {
             "message": "The illumination mode cannot be changed while the Illuminator is holding this channel. Turn the Illuminator off first, which puts the camera back to the mode it was in, then choose the mode you want."
@@ -502,6 +589,9 @@
         },
         "audio_needs_ffmpeg": {
             "message": "Playing audio needs the ffmpeg integration, which is not set up. Add `ffmpeg:` to configuration.yaml and restart Home Assistant"
+        },
+        "privacy_mask_not_found": {
+            "message": "{device} has no privacy mask to show or hide there: {reason}"
         },
         "audio_declined": {
             "message": "{device} refused the clip: {reason}"
@@ -593,6 +683,10 @@
         "channel_not_added": {
             "title": "Channel {channel} on {address} was not added",
             "description": "You ticked channel {channel} while adding this recorder, and it could not be added, so it has been skipped. The rest were added normally.\n\nThe reason given was `{reason}`. The usual causes are that the camera on that channel has stopped answering since the recorder last saw it, that the slot is enabled on the recorder with no camera actually in it, or that the recorder serves that channel over ONVIF, which this integration cannot drive.\n\nCheck the channel in the recorder's own interface, then add it from Add Integration once it is working. The Home Assistant log has the full reason."
+        },
+        "duplicate_address": {
+            "title": "A second entry for {address}",
+            "description": "The device at {address} port {port} is already set up as **{existing}**, and a second config entry has just been added for it.\n\nThis is allowed, and in some setups it is meant: two entries can hold different credentials for one device, and a recorder added before the channels were merged into one entry can look like this too. If that is what you wanted, ignore this notice.\n\nIf it was not, the usual cause is that the first entry came up unidentified and the device was added again. Two entries give you two of every entity, and while the device is refusing requests they retry twice as hard, which makes a locked account take longer to clear.\n\nTo undo it, delete whichever entry you do not want from Settings, Devices and services. Nothing on the device itself is changed either way."
         },
         "siblings_remain": {
             "title": "{count} more Dahua entries still use {address}",
@@ -726,6 +820,7 @@
                         "area": "Area (moves this device to it)",
                         "events": "Events to subscribe to",
                         "auto_detect_channel": "Auto-detect channel index (disable if HTTP snapshot at channel=0 works but RTSP only streams on channel=1)",
+                        "snapshot_channel_from_zero": "Number stills from zero (tick only if snapshot.cgi?channel=0 shows the FIRST camera and channel=1 shows the SECOND; leave off if both show the first camera)",
                         "nvr_active_deterrence": "Enable NVR active deterrence controls",
                         "manual_siren": "Manually enable Siren entity",
                         "manual_security_light": "Manually enable Security Light entity",
