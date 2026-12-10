@@ -12,8 +12,11 @@ from homeassistant.exceptions import HomeAssistantError
 from custom_components.dahua import DahuaDataUpdateCoordinator
 
 from . import dahua_utils, entry_coordinators
+from .client import vth_ring_tones
 from .const import (
     DOMAIN,
+    DOORBELL_CHIME_OPTIONS,
+    DOORBELL_CHIME_WRITES,
     EXPOSURE_ANTI_FLICKER_OPTIONS,
     EXPOSURE_ANTI_FLICKER_VALUE_BY_OPTION,
     VIDEO_COLOR_STYLE_OPTIONS,
@@ -160,6 +163,10 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_devices):
         if coordinator.supports_lighting_schemes():
             devices.append(DahuaLightingSchemeSelect(coordinator, entry))
 
+        # Only a doorbell that answered with the chime table (#1258).
+        if coordinator.supports_doorbell_chime():
+            devices.append(DahuaDoorbellChimeSelect(coordinator, entry))
+
         # The non-Amcrest SmartMotionDetect path only: it carries a Sensitivity
         # word, and supports_smart_motion_detection() is already the per-channel
         # "this channel has a row" signal the enable switch uses.
@@ -173,6 +180,7 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_devices):
             links = coordinator.get_vth_camera_links() or {}
             for vto in links.get("vtos") or {}:
                 devices.append(DahuaVthCameraLinkSelect(coordinator, entry, vto))
+        devices.extend(vto_ring_tone_selects(coordinator, entry))
 
         # The initialization probe settles which fields this channel exposes.
         for key in getattr(coordinator, "_encode_audio_keys", ()):
@@ -191,10 +199,46 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_devices):
     )
 
 
+# What an encoder format's audio source select is called: (translation key, the Encode
+# half, whether it is that half's first row).
+#
+# The names follow the camera entities, which call these streams Main, Sub and
+# Sub_2 (`to_stream_name`). The source select used to say "Main format 1" and "Extra
+# format 1", which are Dahua's table names and a second name for a stream the
+# same device page already called something else.
+#
+# - `MainFormat[0]` is the main stream.
+# - `ExtraFormat[n]` is sub stream n+1. The first carries no number, as the
+#   camera entity carries none.
+# - `MainFormat[1]` and up keep their number and are not described. A channel
+#   holds up to four (counted on one installation with a recorder and a door
+#   station: fifteen channels with three, eleven of them with a fourth). They
+#   are further encoder settings for the main stream, and the device does not
+#   say what each is for, so the name does not either.
+#
+# A table, not a key built in `__init__`, so the tests that pair every key with
+# a string and an icon can read the four of them.
+ENCODE_AUDIO_SOURCE_NAMES = (
+    ("encode_audio_source_main", "MainFormat", True),
+    ("encode_audio_source_main_format", "MainFormat", False),
+    ("encode_audio_source_sub", "ExtraFormat", True),
+    ("encode_audio_source_sub_n", "ExtraFormat", False),
+)
+
+
+def encode_audio_source_key(format_type: str, format_index: int) -> str:
+    """The translation key for one encoder format's audio source select."""
+    for key, half, first in ENCODE_AUDIO_SOURCE_NAMES:
+        if half == format_type and first == (format_index == 0):
+            return key
+    raise ValueError(
+        "no audio source select name for %s[%s]" % (format_type, format_index)
+    )
+
+
 class DahuaEncodeAudioSourceSelect(DahuaBaseEntity, SelectEntity):
     """Choose the source used by one Dahua encoder format."""
 
-    _attr_translation_key = "encode_audio_source"
     _attr_entity_category = EntityCategory.CONFIG
     _attr_options = ["Coaxial", "BNC"]
 
@@ -207,9 +251,12 @@ class DahuaEncodeAudioSourceSelect(DahuaBaseEntity, SelectEntity):
             f"{coordinator.get_serial_number()}_audio_source_"
             f"{format_type.lower()}_{format_index}"
         )
+        self._attr_translation_key = encode_audio_source_key(format_type, format_index)
+        # Each name uses at most one of these, and both are the same number:
+        # the position counted from one.
         self._attr_translation_placeholders = {
-            "format_type": format_type.replace("Format", ""),
             "format_index": str(format_index + 1),
+            "stream_index": str(format_index + 1),
         }
 
     @property
@@ -729,6 +776,135 @@ class DahuaExposureAntiFlickerSelect(DahuaBaseEntity, SelectEntity):
             return
         await self._coordinator.async_set_exposure_anti_flicker(option)
         await self._coordinator.async_refresh()
+
+
+class DahuaDoorbellChimeSelect(DahuaBaseEntity, SelectEntity):
+    """Which chime a doorbell rings on a press: mechanical, digital or none.
+
+    Asked for in #1258 by the owner of an AD410 whose old battery shuts the
+    doorbell down when the mechanical chime draws on it in the cold. None
+    silences the chime and nothing else: the press still reaches Home
+    Assistant, measured on that AD410. Choosing Mechanical in the Amcrest app
+    afterwards puts the defaults back, so the setting can be undone from
+    either side.
+    """
+
+    _attr_translation_key = "doorbell_chime"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_options: ClassVar[list[str]] = list(DOORBELL_CHIME_OPTIONS)
+
+    def __init__(self, coordinator: DahuaDataUpdateCoordinator, config_entry):
+        super().__init__(coordinator, config_entry)
+        self._coordinator = coordinator
+
+    @property
+    def unique_id(self):
+        return self._coordinator.get_serial_number() + "_doorbell_chime"
+
+    @property
+    def current_option(self):
+        return self._coordinator.get_doorbell_chime()
+
+    async def async_select_option(self, option: str) -> None:
+        if option not in DOORBELL_CHIME_WRITES:
+            return
+        await self._coordinator.client.async_set_doorbell_chime(option)
+        await self._coordinator.async_refresh()
+
+
+def vto_ring_tone_selects(coordinator, entry) -> list:
+    """One ring tone select per door station, on a monitor whose tones are known.
+
+    Three things have to hold, and each is a reason not to offer one:
+
+    - the device says it is an indoor monitor;
+    - its model is one whose tones have been heard (`vth_ring_tones`), because
+      a tone that is not on the monitor is a doorbell that rings in silence;
+    - the slot carries a `RingFile` at all.
+    """
+    if not coordinator.is_indoor_monitor():
+        return []
+    if not vth_ring_tones(coordinator.get_model()):
+        return []
+    vtos = (coordinator.get_vth_camera_links() or {}).get("vtos") or {}
+    return [
+        DahuaVtoRingToneSelect(coordinator, entry, vto)
+        for vto, slot in vtos.items()
+        if slot.get("ring_file") is not None
+    ]
+
+
+class DahuaVtoRingToneSelect(DahuaBaseEntity, SelectEntity):
+    """Which tone a monitor rings with for calls from ONE door station.
+
+    `VTOInfo.VtoNN.RingFile`, beside the ring volume in the same slot. Measured
+    on two VTH5221D with the owner at the door: `phone_ring2.pcm` changed the
+    ring to a telephone sound on the monitor it was set on and not on the
+    other, and `phone_ring1.pcm` put it back.
+
+    The options are the tones heard on this model and nothing else. The
+    monitor will store any path it is given and ring silently for one that is
+    not there, so there is no free text and no "custom" option.
+
+    A tone set some other way that is not one of these shows as unknown, not
+    as the first option: something is set, and it is not one this knows.
+    """
+
+    _attr_translation_key = "vth_vto_ring_tone"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, coordinator: DahuaDataUpdateCoordinator, config_entry, vto: str):
+        super().__init__(coordinator, config_entry)
+        self._coordinator = coordinator
+        self._vto = vto
+        self._attr_translation_placeholders = {"vto": self._slot().get("name") or vto}
+
+    @property
+    def unique_id(self):
+        return "{0}_vto_ring_tone_{1}".format(
+            self._coordinator.get_serial_number(), self._vto.lower()
+        )
+
+    def _slot(self) -> dict:
+        links = self._coordinator.get_vth_camera_links() or {}
+        return (links.get("vtos") or {}).get(self._vto) or {}
+
+    def _tones(self) -> dict:
+        return vth_ring_tones(self._coordinator.get_model())
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._slot().get("ring_file") is not None
+
+    @property
+    def options(self) -> list:
+        return list(self._tones())
+
+    @property
+    def current_option(self):
+        held = self._slot().get("ring_file")
+        for option, path in self._tones().items():
+            if path == held:
+                return option
+        return None
+
+    async def async_select_option(self, option: str) -> None:
+        path = self._tones().get(option)
+        if path is None:
+            return
+        landed = await self._coordinator.client.async_set_vth_vto_ring_tone(
+            self._vto, path
+        )
+        await self._coordinator.async_refresh()
+        if not landed:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="vth_vto_ring_tone_ignored",
+                translation_placeholders={
+                    "device": self._coordinator.get_device_name(),
+                    "vto": self._slot().get("name") or self._vto,
+                },
+            )
 
 
 # The option for "no camera": the VTH shows the VTO's own picture. A slug, so

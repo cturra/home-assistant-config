@@ -3,7 +3,9 @@
 import asyncio
 import contextvars
 import datetime
+import hashlib
 import logging
+import os
 import re
 import socket
 import time
@@ -25,6 +27,7 @@ from .audio import (
 from .const import (
     ALL_EVENTS,
     DOMAIN,
+    DOORBELL_CHIME_WRITES,
     EXPOSURE_ANTI_FLICKER_OPTION_BY_VALUE,
     EXPOSURE_COMPENSATION_MAX,
     EXPOSURE_COMPENSATION_MIN,
@@ -54,11 +57,15 @@ VTH_PHONE_TABLE = "VideoTalkPhoneGeneral"
 from hashlib import md5
 from urllib.parse import quote, unquote
 
+from . import request_tally
 from . import white_light_override as wlo
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
 TIMEOUT_SECONDS = 20
+# Listing a day's recordings is one request per hundred files, and a camera
+# recording a file per event has thousands (#1265).
+FIND_RECORDINGS_TIMEOUT_SECONDS = 60
 
 # How long before a request's own deadline the RPC2 fallback inside it gives up.
 #
@@ -137,6 +144,91 @@ RPC2_EVENT_REFUSALS_BEFORE_DROPPING = 3
 # for up to ten minutes. So a successful cycle sends this instead. on_receive
 # records transport activity before it parses, and this parses to no event.
 RPC2_EVENT_HEARTBEAT = b"Heartbeat\r\n"
+
+# getEventIndexes can answer more than a channel. A DH-IPC-HDW2849TM-S-IL on
+# 3.120 with three intrusion rules on its one channel answered 131072
+# (0x20000) and 196608 (0x30000) while someone was in a zone, one entry per
+# active rule, and its own event stream reported index=0 for the same events
+# (#1176). The high bits look like the rule; the low 16 are the channel. Read
+# whole, no channel matched and the event was dropped.
+#
+# Decoded for the measured code only. Another code's index is not known to
+# be packed this way, and some carry something else entirely: AlarmLocal's
+# is a terminal, and can be -1. Those are passed through untouched.
+EVENT_INDEX_CHANNEL_MASK = 0xFFFF
+EVENT_INDEX_PACKED_CODES = frozenset({"CrossRegionDetection"})
+
+
+def event_index_channel(code: str, raw: int) -> int:
+    """The channel an index from getEventIndexes for `code` belongs to."""
+    if code not in EVENT_INDEX_PACKED_CODES or raw <= EVENT_INDEX_CHANNEL_MASK:
+        return raw
+    channel = raw & EVENT_INDEX_CHANNEL_MASK
+    _LOGGER.debug(
+        "getEventIndexes answered %d (0x%X) for %s, read as channel %d",
+        raw,
+        raw,
+        code,
+        channel,
+    )
+    return channel
+
+
+# How few rows a getEventIndexes answer can have and still be recognised as
+# one state per channel. See `event_index_rows_are_channel_states`: below
+# three, the two shapes can spell the same answer.
+EVENT_INDEX_STATE_ROWS_MINIMUM = 3
+
+
+def event_index_rows_are_channel_states(rows) -> bool:
+    """Whether a getEventIndexes answer is one 0/1 state per channel.
+
+    `rows` is the answer as (position, value) pairs, in the order sent.
+
+    The answer comes in two shapes, and they mean opposite things.
+
+    **A list of what is active.** Each value is an active index and there is a
+    row only for those. Measured on a DHI-NVR5464-16P-EI: `channels[0]=14`
+    while channel 14 saw motion, and `Error: No Events` with nothing active.
+    This is the shape every caller here was written for.
+
+    **A state for every channel.** The position is the channel and the value
+    says whether it is active. Measured by @hakkitorlakcik on a
+    DHI-NVR2108HS-8P-S2 on 3.205 (#1233), for VideoMotion, with nothing else
+    connected to the recorder:
+
+        idle                     channels[0]=0 ... channels[7]=0
+        someone passing ch 2     channels[2]=1, the other seven 0
+        someone passing ch 7     channels[7]=1, the other seven 0
+
+    Read as the first shape, that recorder had channel 0 in motion for ever,
+    channel 1 in motion whenever anything moved anywhere, and channels 2 to 7
+    never.
+
+    **Told apart from the answer alone.** A list of active indexes names each
+    one once, so three or more rows that are all 0 or 1 cannot be one: it
+    would have to repeat itself. So that, with the positions counting up from
+    0, is the state shape, and anything else is read as a list, as before.
+
+    What that leaves undecided is a device that answers in states and has one
+    or two channels: `channels[0]=0` is "idle" in one shape and "channel 0 is
+    active" in the other, and nothing in the answer says which. Such an
+    answer is still read as a list. No device has been seen to send it.
+    """
+    if len(rows) < EVENT_INDEX_STATE_ROWS_MINIMUM:
+        return False
+    return all(
+        position == expected and value in (0, 1)
+        for expected, (position, value) in enumerate(rows)
+    )
+
+
+def event_indexes_from_rows(code: str, rows) -> set:
+    """The active channels in a getEventIndexes answer, in either shape."""
+    if event_index_rows_are_channel_states(rows):
+        return {position for position, value in rows if value}
+    return {event_index_channel(code, value) for _position, value in rows}
+
 
 # One NVR carries a config entry per channel, and every entry sets itself up at
 # the same moment. Dahua's HTTP server is small: a dozen simultaneous CGI calls
@@ -519,6 +611,28 @@ _RPC2_TABLE_UNAVAILABLE: set = set()
 # picked up by paying one refusal again.
 _HOST_CGI_CONFIG_ABSENT: set = set()
 
+# (device, channel, profile) the whole-channel `Lighting[ch]` read left out
+# while the direct read `Lighting[ch][p]` had rows for it. That profile of that
+# channel is read directly from then on, without asking the channel read first.
+#
+# Per channel, and only this one direction. A channel read without a profile
+# is never believed on its own: the direct read is asked every time, because
+# nothing one channel's answer carries shows another channel's is complete
+# (rroller on #1247, twice).
+_LIGHTING_LEFT_OUT: set = set()
+
+# Devices a READ has shown to answer CGI in a way no HTTP parser accepts
+# (#1176). Narrower than the set above on purpose, and keyed by device rather
+# than by account because it is the firmware that does it.
+#
+# It exists for the one request that cannot be asked twice. A read that came
+# back unreadable is simply asked again over RPC2, and a config write is checked
+# by reading the table first. A reboot has nothing to read back, so `reboot()`
+# has to know BEFORE it sends anything whether this device's CGI answer will be
+# readable, and only an earlier read can tell it. Learnt from identity reads,
+# config reads and the event subscription, never from the reboot itself.
+_HOST_CGI_UNREADABLE: set = set()
+
 # Hosts where an RPC2 field write has been seen to take the rest of its table
 # with it.
 #
@@ -550,7 +664,7 @@ class _SharedRpc2Session:
     That is the same move _SharedRead makes, for the same reason.
     """
 
-    __slots__ = ("client", "keepalive", "refs", "session", "task")
+    __slots__ = ("client", "keepalive", "proved", "refs", "session", "task")
 
     def __init__(self, session: aiohttp.ClientSession, client, task) -> None:
         self.session = session
@@ -558,6 +672,9 @@ class _SharedRpc2Session:
         self.task = task
         self.refs = 0
         self.keepalive = None
+        # (login task, credentials identity, when) for the login the device
+        # last accepted on this session. See `note_rpc2_login`.
+        self.proved = None
 
 
 async def _rpc2_keepalive(holder: "_SharedRpc2Session", interval: float) -> None:
@@ -638,6 +755,167 @@ async def _release_rpc2(key) -> None:
             await holder.session.close()
 
 
+# (device, username, password digest) -> the number of the latest request the
+# device answered 2xx to while it carried those credentials, counted across
+# everything. A number and not a time, so "since the stream began waiting"
+# needs no clock: the stream notes the count and looks for a larger one.
+#
+# Recorded where the device is shown a password and nowhere else. A poll
+# finishing is not evidence: one whose reads were all answered from the cache,
+# or that had nothing due, sends the device nothing, and the read cache is keyed
+# by user and not by password, so an answer in it may have been fetched by an
+# entry holding a different password (rroller on #1241).
+#
+# Two exchanges show the device a password:
+#
+#   * the digest exchange, on every signed request it answers 2xx;
+#   * an RPC2 login, and after it each answer on the session that login opened.
+#
+# The second is there because some devices have no first: an SL300 answers 404
+# to every /cgi-bin/ path, and #1176's camera answers CGI in bytes no parser
+# accepts, so neither ever completes a digest exchange. A stream waiting on
+# digest evidence alone never attached on them, with its owner reading the
+# device successfully throughout (rroller's third review of #1241).
+_CREDENTIALS_ACCEPTED: dict = {}
+# The same key -> the count at which the device last REFUSED a request carrying
+# those credentials. An answer on an RPC2 session shows the device honouring a
+# login made earlier, and a session can outlive the password that opened it.
+# So once these credentials have been refused, a session they opened before
+# that proves nothing more, and only a new login or a signed 2xx does.
+_CREDENTIALS_REFUSED: dict = {}
+# One count for both, so "before" and "after" need no clock.
+_ACCEPTANCES = {"count": 0}
+# The password is only ever compared, so it is kept as a digest, salted per
+# process so that the value means nothing anywhere else.
+_ACCEPTANCE_SALT = os.urandom(16)
+
+
+def credentials_identity(client):
+    """The device and the account a client logs in with, or None.
+
+    Address and port, because two devices can sit behind one address on two
+    ports. Username and password, because two entries on one device can hold
+    two accounts, or one account with an old password in one of them.
+
+    None for a client that does not say, and nothing is ever taken as proof
+    about a None.
+    """
+    return _identity(
+        getattr(client, "_device", None),
+        getattr(client, "_username", None),
+        getattr(client, "_password", None),
+    )
+
+
+def _identity(device, username, password):
+    if device is None or username is None or password is None:
+        return None
+    digest = hashlib.sha256(
+        _ACCEPTANCE_SALT + str(password).encode("utf-8")
+    ).hexdigest()
+    return (device, username, digest)
+
+
+def credentials_acceptance_mark() -> int:
+    """Where the count of accepted requests stands now."""
+    return _ACCEPTANCES["count"]
+
+
+def note_credentials_accepted(client) -> None:
+    """The device has just answered 2xx to a request carrying these credentials."""
+    identity = credentials_identity(client)
+    if identity is None:
+        return
+    _note_accepted(identity)
+
+
+def _note_accepted(identity) -> int:
+    _ACCEPTANCES["count"] += 1
+    _CREDENTIALS_ACCEPTED[identity] = _ACCEPTANCES["count"]
+    return _ACCEPTANCES["count"]
+
+
+def note_credentials_refused(client) -> None:
+    """The device has just answered 401 to an exchange with these credentials."""
+    identity = credentials_identity(client)
+    if identity is None:
+        return
+    _ACCEPTANCES["count"] += 1
+    _CREDENTIALS_REFUSED[identity] = _ACCEPTANCES["count"]
+
+
+def note_rpc2_login(device, holder) -> None:
+    """The device has accepted the login this shared session was opened with.
+
+    Recorded once per login, against the password **the session** holds. The
+    session is shared by device and username, so a second entry with an old
+    password reaches the device through the first entry's login, and that says
+    nothing about the old password.
+    """
+    task = getattr(holder, "task", None)
+    proved = getattr(holder, "proved", None)
+    if task is None or (proved is not None and proved[0] is task):
+        return
+    rpc2 = getattr(holder, "client", None)
+    identity = _identity(
+        device, getattr(rpc2, "_username", None), getattr(rpc2, "_password", None)
+    )
+    if identity is None:
+        return
+    try:
+        holder.proved = (task, identity, _note_accepted(identity))
+    except AttributeError:
+        # A holder that cannot remember it. The login is still recorded.
+        pass
+
+
+def note_rpc2_login_refused(device, holder) -> None:
+    """The device has turned down a login made with this session's password.
+
+    The same fact as a signed 401, learnt on the other transport. Without it
+    an account accepted over CGI and then refused at RPC2 login still read as
+    accepted to a stream that looked afterwards.
+    """
+    rpc2 = getattr(holder, "client", None)
+    identity = _identity(
+        device, getattr(rpc2, "_username", None), getattr(rpc2, "_password", None)
+    )
+    if identity is None:
+        return
+    _ACCEPTANCES["count"] += 1
+    _CREDENTIALS_REFUSED[identity] = _ACCEPTANCES["count"]
+
+
+def note_rpc2_answer(holder, login_task) -> None:
+    """The device has answered a call on the session `login_task` opened.
+
+    Evidence for the credentials that opened it, unless the device has refused
+    those same credentials since: see `_CREDENTIALS_REFUSED`.
+    """
+    proved = getattr(holder, "proved", None)
+    if proved is None or login_task is None or proved[0] is not login_task:
+        return
+    _task, identity, opened = proved
+    if _CREDENTIALS_REFUSED.get(identity, 0) > opened:
+        return
+    _note_accepted(identity)
+
+
+def credentials_accepted_since(client, mark: int) -> bool:
+    """Whether the device accepted this client's own credentials after `mark`,
+    and has not refused them since."""
+    identity = credentials_identity(client)
+    if identity is None:
+        return False
+    accepted = _CREDENTIALS_ACCEPTED.get(identity, 0)
+    # Newer than the mark, and newer than the last time the device refused
+    # this same account. Without the second, an acceptance followed by a
+    # signed 401 still read as accepted to a stream that looked afterwards:
+    # the acceptance was after its mark, and the refusal that came later was
+    # never consulted (rroller's fifth review of #1241).
+    return accepted > mark and accepted > _CREDENTIALS_REFUSED.get(identity, 0)
+
+
 def _digest_state(device: str, username: str) -> dict:
     """The digest state shared by every client for this device and user.
 
@@ -676,6 +954,52 @@ def rpc2_software_version(params) -> str | None:
     if isinstance(build, str) and build.strip():
         return f"{number.strip()},build:{build.strip()}"
     return number.strip()
+
+
+# The ring tones an indoor monitor has been HEARD to play, by model.
+#
+# `VTOInfo.VtoNN.RingFile` is a path on the monitor, and the monitor stores
+# whatever it is given: there is no list of files to read, and no service that
+# lists them (`system.listService` on a VTH5221D has no file manager at all).
+# A path to a file that is not there is accepted with `result: true`, reads
+# back intact, and **the monitor then rings in silence**.
+#
+# So only what somebody has stood next to goes here. Measured 2026-11-27 on two
+# DHI-VTH5221D (3.000.0012000.0.R) with the owner pressing a VTO2000A's button:
+#
+#     phone_ring1.pcm   the factory tone, in all twenty slots of both monitors
+#     phone_ring2.pcm   a telephone ring
+#     phone_ring3.pcm, 4, 5 and 6   accepted, stored, and silent
+#
+# A model that is not listed gets no select. Another monitor may well carry the
+# same two files, or more, and the way to find out is to listen, not to guess:
+# the cost of guessing wrong is a doorbell nobody hears.
+#
+# The name is matched whole, after the spelling and the vendor prefix are taken
+# off. It was a substring, which also offered the select on a VTH5221D-S2 and on
+# anything else with those eight characters in its name, none of which anybody
+# has listened to (rroller's review of #1249). A hardware revision is a
+# different monitor until its files have been heard.
+VTH_RING_TONES = {
+    "VTH5221D": {
+        "ring_1": "/mnt/data/Sounds/phoneRing/phone_ring1.pcm",
+        "ring_2": "/mnt/data/Sounds/phoneRing/phone_ring2.pcm",
+    },
+}
+
+
+def vth_ring_tones(model) -> dict:
+    """Option to file path for a monitor of this model, or {} for one not heard."""
+    return dict(VTH_RING_TONES.get(_bare_model(model), {}))
+
+
+def _bare_model(model) -> str:
+    """A model as the table spells it: upper case, without `DHI-` or `DH-`."""
+    model = str(model or "").strip().upper()
+    for prefix in ("DHI-", "DH-"):
+        if model.startswith(prefix):
+            return model[len(prefix) :]
+    return model
 
 
 def _configured(entry) -> bool:
@@ -728,9 +1052,15 @@ def vth_camera_links(vto_table, camera_table) -> dict:
             continue
         link = entry.get("LinkIPC")
         volume = entry.get("RingVolume")
+        ring_file = entry.get("RingFile")
         vtos[key] = {
             "name": str(entry.get("MachineAddress") or "").strip() or key,
             "link": link if isinstance(link, str) else "",
+            # The path the monitor plays for this door station's calls, or
+            # None where the slot has no such field. See VTH_RING_TONES.
+            "ring_file": (
+                ring_file if isinstance(ring_file, str) and ring_file else None
+            ),
             # None rather than a default, so the entity can be withheld from a
             # slot that does not carry one. A slider reading an invented 0 is
             # worse than no slider (#641), and it would be a slider that looks
@@ -2020,6 +2350,10 @@ class DahuaClient:
     # took 44 of them down with an AttributeError the moment the session was
     # acquired.
     _rpc2_over_dhip = False
+    # Which device this is, address and port. Set by the constructor; a class
+    # level default because much of the suite builds clients with
+    # `object.__new__`, and the Lighting read keys what it has learnt by it.
+    _device = None
     _require_reported_serial = False
     # Whether this device's identity came from `getSerialNo` after
     # `getSystemInfo` refused (#1128). Read by `async_setup_entry`, which
@@ -2036,6 +2370,12 @@ class DahuaClient:
     identity_from_rpc2 = False
     _rpc2_identity_asked = False
     _rpc2_identity = None
+
+    # Whether this account has been refused MotionDetect with HTTP 403, so the
+    # poll stops asking (#1235). On the client because each channel builds its
+    # own client and a reload builds new ones, so a reload asks again: an
+    # account given more rights gets its setting back without a restart.
+    _motion_detect_refused = False
 
     def __init__(
         self,
@@ -2593,6 +2933,7 @@ class DahuaClient:
         if error.status in self.CONFIG_CGI_ABSENT:
             return await self._vth_identity_over_rpc2()
         if refusal_is_mangled_framing(error):
+            _HOST_CGI_UNREADABLE.add(self._device)
             return await self._identity_over_rpc2()
         return None
 
@@ -2794,6 +3135,24 @@ class DahuaClient:
         second name for it.
         """
         return await self._async_set_vto_slot_field(vto, "RingVolume", int(volume))
+
+    async def async_set_vth_vto_ring_tone(self, vto: str, ring_file: str) -> bool:
+        """Set the tone a monitor rings with for calls from VTOInfo slot `vto`.
+
+        Only a file somebody has heard play (`VTH_RING_TONES`). The monitor
+        accepts any path, answers `result: true`, reads it back intact, and
+        rings in silence if the file is not there. So a path this does not
+        know raises here and nothing is sent.
+
+        The same whole-table write the ring volume and the camera link make.
+        """
+        heard = {path for tones in VTH_RING_TONES.values() for path in tones.values()}
+        if ring_file not in heard:
+            raise ValueError(
+                "%r is not a ring tone that has been heard to play, and a monitor "
+                "given a file it does not have rings silently" % (ring_file,)
+            )
+        return await self._async_set_vto_slot_field(vto, "RingFile", ring_file)
 
     async def async_get_video_talk_phone_general(self) -> dict:
         """An indoor monitor's call settings, flat, or {} if it has none.
@@ -3219,15 +3578,47 @@ class DahuaClient:
             return {"vendor": "Generic RTSP"}
 
     async def reboot(self) -> dict:
-        """Reboot, over CGI, falling back to RPC2 if the CGI path is absent.
+        """Reboot over CGI, or over RPC2 where CGI cannot carry it.
 
         Measured on an SL300: magicBox.reboot answers result=true and the device
         only then goes down, so this returns before the connection drops rather
         than having to treat a dropped request as a success.
+
+        **One press must never send two reboots**, and a reboot has nothing to
+        read back, so which transport carries it is decided before anything is
+        sent wherever it can be:
+
+        - **A device a read has already shown to answer CGI unreadably**
+          (`_HOST_CGI_UNREADABLE`, #1176's DH-IPC-HDW2849TM-S-IL on 3.120) is
+          asked over RPC2 and CGI is not tried. Its owner pressed the button on
+          the CGI path: the press raised and the camera stayed up.
+        - **404 or 501** means the request did not arrive anywhere that could
+          act on it, so the same request is made over RPC2. The SL300's path.
+        - **An unreadable answer from a device not known to give them** says
+          nothing about whether the reboot was taken. The stray bytes come after
+          a complete answer, so the device may well be on its way down. Nothing
+          more is sent, and the press reports that the outcome is unknown. (This
+          used to go on to RPC2, and a device that had already taken the first
+          request was then asked to reboot a second time.)
         """
+        if self._device in _HOST_CGI_UNREADABLE:
+            _LOGGER.debug(
+                "CGI answers on %s cannot be read; rebooting over RPC2 only",
+                self._address,
+            )
+            await self._rpc2_shared_call(
+                lambda client: client.request("magicBox.reboot")
+            )
+            return {"result": True}
         try:
             return await self.get("/cgi-bin/magicBox.cgi?action=reboot")
         except aiohttp.ClientResponseError as cgi_error:
+            if refusal_is_mangled_framing(cgi_error):
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="reboot_outcome_unknown",
+                    translation_placeholders={"device": str(self._address)},
+                ) from cgi_error
             if cgi_error.status not in self.CONFIG_CGI_ABSENT:
                 raise
             _LOGGER.debug(
@@ -3519,9 +3910,99 @@ class DahuaClient:
         table.Lighting[0][0].MiddleLight[0].Light=50
         table.Lighting[0][0].Mode=Auto
         table.Lighting[0][0].Sensitive=3
+
+        **One request per channel, whichever profile is asked for (#1232).**
+        The channel's whole table is read, `Lighting[<channel>]`, and this
+        profile's rows are handed back from it. Setup asks about two profiles
+        of every channel, the live one for the infrared light and 2 for
+        whether the channel has profiles at all, and the poll then reads the
+        live one again. Asked for by profile those were two requests a
+        channel, and on a 19 channel recorder that answers each in six to
+        eight seconds they were about two minutes of a three minute start.
+        Asked for by channel they are one URL, and the read cache answers the
+        second and third.
+
+        Measured on a DHI-NVR5464-16P-EI (channels 0, 1, 3, 6, 11, 12) and a
+        VTO2000A: the rows `Lighting[ch]` returns for profile 0 and for
+        profile 2 are identical to what `Lighting[ch][0]` and `Lighting[ch][2]`
+        return, and a channel with no profile 2 simply has no such rows.
+
+        **The direct read is still the authority** (review of #1247, twice).
+        The channel read is used for what it carries and for nothing else:
+        rows it returns for the profile are that profile's rows. The read
+        this always made, `Lighting[ch][p]`, is made whenever the channel
+        read cannot give them:
+
+        - it failed. A timeout or a dropped connection on the channel read
+          must not become a failed poll on a device whose direct read works,
+          so the failure is logged and the direct read is tried. Its own
+          failure raises as it always did.
+        - it returned nothing for the channel. No firmware has been seen to
+          answer `Lighting[ch][p]` and not `Lighting[ch]`, but one that did
+          would otherwise lose its infrared light here.
+        - it returned rows for the channel and none for this profile. A
+          channel read that holds only the day rows would otherwise read as
+          having no night profile. The first version believed the omission
+          once any channel on the device had shown the profile, and a
+          recorder whose channel 0 carries a night row and whose channel 1
+          leaves it out read channel 1 as having none. So the omission is
+          never believed: the direct read is asked, for this channel, every
+          time. If it has rows the channel read left out, that profile of
+          that channel is read directly from then on (`_LIGHTING_LEFT_OUT`).
+
+        So the saving is one request for each channel that has the profile
+        asked about. A channel without it costs two, as it did before #1232,
+        and a device with no Lighting table costs one request more than
+        before.
+
+        What comes back for a profile the channel does not have is what the
+        direct read answers, unchanged: one line,
+        `Error: Error -1 getting param in name=Lighting[0][2]`, which the
+        parser turns into a dict of one junk key.
         """
         try:
-            return await self.async_get_config(f"Lighting[{channel}][{profile_mode}]")
+            known = (self._device, int(channel), str(profile_mode))
+            channel_rows = f"table.Lighting[{channel}]["
+            profile_rows = f"{channel_rows}{profile_mode}]."
+            left_out = False
+            if known not in _LIGHTING_LEFT_OUT:
+                try:
+                    table = await self.async_get_config(f"Lighting[{channel}]")
+                except aiohttp.ClientResponseError:
+                    # The device's own answer, which `async_get_config` reads
+                    # as empty. One that reaches here is handled below as it
+                    # always was.
+                    raise
+                except (TimeoutError, aiohttp.ClientError) as failed:
+                    _LOGGER.debug(
+                        "Lighting[%s] could not be read on %s (%s); asking for "
+                        "profile %s directly",
+                        channel,
+                        self._address,
+                        type(failed).__name__,
+                        profile_mode,
+                    )
+                    table = {}
+                rows = {
+                    key: value
+                    for key, value in table.items()
+                    if key.startswith(profile_rows)
+                }
+                if rows:
+                    return rows
+                left_out = any(key.startswith(channel_rows) for key in table)
+            direct = await self.async_get_config(f"Lighting[{channel}][{profile_mode}]")
+            if left_out and any(key.startswith(profile_rows) for key in direct):
+                _LIGHTING_LEFT_OUT.add(known)
+                _LOGGER.debug(
+                    "Lighting[%s] on %s left out profile %s, which the direct "
+                    "read has; reading that profile of that channel directly "
+                    "from now on",
+                    channel,
+                    self._address,
+                    profile_mode,
+                )
+            return direct
         except aiohttp.ClientResponseError as e:
             if e.status == 400:
                 # Some cams/dvrs/nvrs might not support this option.
@@ -3535,11 +4016,36 @@ class DahuaClient:
         Example response:
         table.MotionDetect[0].DetectVersion=V3.0
         table.MotionDetect[0].Enable=true
+
+        A refused or absent table reads as no keys at all, which the motion
+        switch reports as unknown (#1235). No refusal escapes into the poll's
+        gather, which has no `return_exceptions`. It used to answer
+        `Enable=false` for channel 0 instead, which was a made-up "off".
+
+        A 403 is remembered for this client, so it is not asked again until a
+        reload. In #1235 an account without the rights was refused on every
+        poll, on both cameras, for days. Any other refusal is asked again next
+        time, as before. The URL is the one `async_get_config` builds, so it
+        shares that read's cache entry.
         """
+        if self._motion_detect_refused:
+            return {}
         try:
-            return await self.async_get_config("MotionDetect")
-        except aiohttp.ClientResponseError:
-            return {"table.MotionDetect[0].Enable": "false"}
+            return await self.get(
+                "/cgi-bin/configManager.cgi?action=getConfig&name=MotionDetect"
+            )
+        except aiohttp.ClientResponseError as error:
+            if error.status == 403:
+                self._motion_detect_refused = True
+                _LOGGER.info(
+                    "%s refused this account its motion detection setting "
+                    "(HTTP 403), so it is not asked again until the integration "
+                    "is reloaded, and the Motion Detection switch shows unknown. "
+                    "An account in a group without config rights is the usual "
+                    "cause",
+                    self._address,
+                )
+            return {}
 
     async def async_get_video_analyse_rules_for_amcrest(self):
         """
@@ -3705,6 +4211,23 @@ class DahuaClient:
         # one also answers for a table that only exists where the recorder
         # recognises the camera model, so a refusal is an ordinary answer here.
         return await self.async_get_config("SmartMotionDetect")
+
+    async def async_probe_smart_motion_detection(self) -> dict:
+        """The SmartMotionDetect table, strictly: a refusal raises.
+
+        For the capability probe, which has to tell three answers apart and
+        cannot from `{}`: a 403 or a 400 is the device saying no, a 200 with
+        no rows is the table not being there, and a 500 is the device failing
+        to answer this once (#1243 review). `async_probe_encode` is the same
+        idea for the encoder table.
+
+        Same URL as `async_get_smart_motion_detection`, so the two share one
+        entry in the host read cache. The poll keeps the lenient read: its
+        gather has no `return_exceptions`.
+        """
+        return await self.get(
+            "/cgi-bin/configManager.cgi?action=getConfig&name=SmartMotionDetect"
+        )
 
     async def async_get_video_color(self, fresh: bool = False) -> dict:
         """The picture adjustments per channel. Example output:
@@ -3903,12 +4426,23 @@ class DahuaClient:
         return await self.get(url)
 
     async def async_get_alarm_input_config(self) -> dict:
-        """The recorder's alarm input terminals (#1090).
+        """The recorder's alarm input terminals (#1090), strictly.
 
         Host level, not per channel: `Alarm` is the box's own table of physical
         terminals and takes no channel. Parsed by parse_alarm_inputs.
+
+        Strict, like `async_probe_encode` and for the same reason: its one
+        caller is a capability probe, and `async_get_config` turns an HTTP 400,
+        403 or 500 into `{}`, which is indistinguishable from a box that
+        answered and has no terminals. Both leave the capability off and
+        neither is re-asked, so what the strictness buys is the record: the
+        dump says the box refused, and with what status, instead of saying it
+        has no terminals. That is the distinction #1213 turned up.
+
+        Same URL as `async_get_config("Alarm")`, so it shares one entry in the
+        host read cache and costs no extra request.
         """
-        return await self.async_get_config("Alarm")
+        return await self.get("/cgi-bin/configManager.cgi?action=getConfig&name=Alarm")
 
     async def async_get_alarm_input_slots(self) -> int:
         """How many alarm input terminals the device has, or 0.
@@ -4000,6 +4534,19 @@ class DahuaClient:
     def _rpc2_key(self):
         return (self._device, self._username)
 
+    def _note_request(self, url: str) -> None:
+        """Count a request that is about to be sent. See request_tally.py.
+
+        Called at each place a request leaves this client, after the read
+        cache, so what is counted is what the device was actually asked.
+        `getattr` because much of the suite builds clients with
+        `object.__new__`, and a client that cannot say which device it is
+        counts nothing.
+        """
+        request_tally.note(
+            getattr(self, "_device", None), request_tally.request_name(url)
+        )
+
     async def _shared_rpc2(self) -> "_SharedRpc2Session":
         """This host's RPC2 session, logged in on first use.
 
@@ -4030,6 +4577,12 @@ class DahuaClient:
                 self._use_https,
                 dhip_transport=self._new_dhip_transport(),
             )
+            # Counted with the CGI requests, so the dump shows a device
+            # whose reads moved to RPC2 as that and not as a device asked less.
+            device = getattr(self, "_device", None)
+            client.on_request = lambda method, params=None: request_tally.note(
+                device, request_tally.rpc2_request_name(method, params)
+            )
             holder = _SharedRpc2Session(session, client, None)
             _HOST_RPC2[key] = holder
         if not self._rpc2_acquired:
@@ -4041,6 +4594,7 @@ class DahuaClient:
         try:
             response = await asyncio.shield(holder.task)
         except DhipLoginRefused as refused:
+            note_rpc2_login_refused(self._device, holder)
             if holder.task is not None and holder.task.done():
                 holder.task = None
             # Use the same auth path as CGI so the coordinator can request
@@ -4052,7 +4606,14 @@ class DahuaClient:
                 status=401,
                 message="DHIP login refused",
             ) from refused
-        except Exception:
+        except Exception as failed:
+            # Only the device declining the login itself. A dropped
+            # connection or a timeout has shown it no password.
+            if (
+                isinstance(failed, Rpc2MethodRefused)
+                and failed.method == RPC2_LOGIN_METHOD
+            ):
+                note_rpc2_login_refused(self._device, holder)
             # Clear the login, not the holder: the entries still hold
             # references to it, and the next read should try again.
             if (
@@ -4062,6 +4623,8 @@ class DahuaClient:
             ):
                 holder.task = None
             raise
+
+        note_rpc2_login(self._device, holder)
 
         if keepalive_needs_starting(holder.keepalive):
             interval = (response.get("params") or {}).get(
@@ -4094,11 +4657,14 @@ class DahuaClient:
             holder = await self._shared_rpc2()
             login_task = getattr(holder, "task", None)
             try:
-                return await action(holder.client)
+                answer = await action(holder.client)
             except Rpc2MethodRefused as exc:
                 if attempt == 2 or not rpc2_refusal_is_a_stale_login(exc):
                     raise
                 await drop_stale_rpc2_login(holder, login_task)
+            else:
+                note_rpc2_answer(holder, login_task)
+                return answer
         raise RuntimeError("Dahua RPC2 shared call did not return")
 
     # Direct-camera CoaxialControlIO RPC2 calls use channel 0, matching the
@@ -6195,6 +6761,28 @@ class DahuaClient:
         # and took every entity on the channel with it. That is #1006's shape.
         return await self.async_get_config("DisableLinkage")
 
+    async def async_get_audio_output_count(self) -> int | None:
+        """How many audio outputs the device says it has, or None if it did not say.
+
+        `devAudioOutput.cgi?action=getCollect` answers one line, `result=N`.
+        Measured (#177): `result=1` on a DH-IPC-HDW3549H-AS-PV, which has a
+        speaker, on a VTO2000A, a VTO2202F and a VTO2211G, and on a
+        DHI-NVR5464-16P-EI; `result=0` on an IPC-HDW2549TM-S-IL, which has a
+        microphone and no speaker.
+
+        About the device, not a channel: a recorder answers for its own audio
+        output, which says nothing about the camera behind a channel.
+
+        Raises what the request raises, so the caller can tell a refusal from
+        silence. An answer with no number in it reads as None, never as 0: 0
+        is the device saying it has none.
+        """
+        answer = await self.get("/cgi-bin/devAudioOutput.cgi?action=getCollect")
+        try:
+            return int(str(answer.get("result", "")).strip())
+        except ValueError:
+            return None
+
     async def async_get_cloud_connection(self) -> dict:
         """Read the device's cloud table (Dahua's easy4ip / DMSS connection).
 
@@ -6242,6 +6830,43 @@ class DahuaClient:
                 self._address,
             )
             return await self._rpc2_set_config_field("VSP_PaaS.Enable", bool(enabled))
+
+    async def async_get_external_doorbell(self) -> dict:
+        """Read the doorbell's chime table (#1258).
+
+        Measured by @prashker on an AD410, which answers
+
+            table.ExternalDoorBell.Enable=true
+            table.ExternalDoorBell.Time=0
+            table.ExternalDoorBell.Type=1
+
+        with a mechanical chime. Not every device has it: a VTO2000A answers
+        HTTP 500 with the body `Error`, and a DHI-NVR5464 answers 403
+        `Authority:check failure`, which is how that recorder says a table
+        does not exist. So the caller judges on the key, not on the read.
+
+        Through async_get_config, so a refusal arrives as {} rather than
+        raising into the poll's fan-out, which has no return_exceptions.
+        """
+        return await self.async_get_config("ExternalDoorBell")
+
+    async def async_set_doorbell_chime(self, option: str) -> dict:
+        """Choose which chime the doorbell rings, or none (#1258).
+
+        Writes Type and Time together, as one of the pairs in
+        `DOORBELL_CHIME_WRITES`, each of which an AD410 has been seen to hold.
+        Both fields rather than Type alone, because the digital chime's Time
+        is left behind otherwise: the app's own Mechanical writes Time=0.
+
+        The two fields are addressed one by one rather than writing the table
+        back, which an AD410 edits in place: @prashker's write of `Enable`
+        alone left Time and Type as they were.
+        """
+        if option not in DOORBELL_CHIME_WRITES:
+            raise ValueError("Unsupported doorbell chime")
+        chime_type, seconds = DOORBELL_CHIME_WRITES[option]
+        url = f"/cgi-bin/configManager.cgi?action=setConfig&ExternalDoorBell.Type={chime_type}&ExternalDoorBell.Time={seconds}"
+        return await self.get(url, verify_ok=True)
 
     async def async_get_intelli_tour(self) -> dict:
         """Read the AI tour plan table, every channel of it in one request.
@@ -6418,12 +7043,11 @@ class DahuaClient:
             return
 
         url = self._base + AUDIO_POST_PATH.format(channel_number)
+        self._note_request(url)
         duration = len(audio) / byte_rate
         chunk = max(1, int(byte_rate // AUDIO_WRITES_PER_SECOND))
 
-        auth = DigestAuth(
-            self._username, self._password, self._session, self._digest_state
-        )
+        auth = self._digest_auth()
 
         def authorization():
             """The header to open with, or None to go without one."""
@@ -6784,7 +7408,7 @@ class DahuaClient:
             self._use_https,
         )
         try:
-            async with asyncio.timeout(TIMEOUT_SECONDS):
+            async with asyncio.timeout(FIND_RECORDINGS_TIMEOUT_SECONDS):
                 return await rpc2.async_find_recordings(
                     channel, start_time, end_time, max_results
                 )
@@ -6972,9 +7596,7 @@ class DahuaClient:
             timeout = aiohttp.ClientTimeout(
                 total=None, sock_read=EVENT_STREAM_READ_TIMEOUT_SECONDS
             )
-            auth = DigestAuth(
-                self._username, self._password, self._session, self._digest_state
-            )
+            auth = self._digest_auth()
             # Both refusals this can meet are caught in one place, because the
             # unreadable one arrives from the request itself rather than from
             # `raise_for_status` (#1176, and the same note as on `get()` below).
@@ -6982,6 +7604,7 @@ class DahuaClient:
             # fallback unreachable for that camera: a subscription it could
             # never read backed off for ever, on a device whose RPC2 works.
             try:
+                self._note_request(url)
                 response = await auth.request("GET", url, timeout=timeout)
                 response.raise_for_status()
             except aiohttp.ClientResponseError as cgi_error:
@@ -6998,6 +7621,7 @@ class DahuaClient:
                     response.close()
                     response = None
                 if unreadable:
+                    _HOST_CGI_UNREADABLE.add(self._device)
                     _LOGGER.info(
                         "The event subscription on %s came back as bytes no HTTP "
                         "parser will read, which is the whole of this device's CGI "
@@ -7280,7 +7904,7 @@ class DahuaClient:
                     indexes = set()
                     for raw in (response.get("params") or {}).get("indexes") or []:
                         try:
-                            indexes.add(int(raw))
+                            indexes.add(event_index_channel(code, int(raw)))
                         except (TypeError, ValueError):
                             continue
 
@@ -7401,9 +8025,8 @@ class DahuaClient:
             response = None
             try:
                 # Asks for a challenge first, as a still does (see get_bytes).
-                auth = DigestAuth(
-                    self._username, self._password, self._session, self._digest_state
-                )
+                auth = self._digest_auth()
+                self._note_request(url)
                 response = await auth.request("GET", url, preemptive=False)
                 response.raise_for_status()
             finally:
@@ -7435,9 +8058,8 @@ class DahuaClient:
             REQUEST_REACHED_DEVICE.set(True)
             response = None
             try:
-                auth = DigestAuth(
-                    self._username, self._password, self._session, self._digest_state
-                )
+                auth = self._digest_auth()
+                self._note_request(url)
                 response = await auth.request(
                     "GET", self._base + url, preemptive=not fresh_challenge
                 )
@@ -7447,6 +8069,20 @@ class DahuaClient:
             finally:
                 if response is not None:
                     response.close()
+
+    def _digest_auth(self) -> DigestAuth:
+        """The digest exchange for one request, reporting back when it is accepted.
+
+        Every request this client signs is built here, so a 2xx to any of them
+        is recorded as the device accepting this client's credentials, and a
+        401 handed back as the device refusing them. See `_CREDENTIALS_ACCEPTED`.
+        """
+        auth = DigestAuth(
+            self._username, self._password, self._session, self._digest_state
+        )
+        auth.on_accepted = lambda: note_credentials_accepted(self)
+        auth.on_refused = lambda: note_credentials_refused(self)
+        return auth
 
     async def async_get_event_indexes_cgi(self, code: str) -> set[int]:
         """Return active channel indexes from the CGI event state endpoint.
@@ -7460,12 +8096,12 @@ class DahuaClient:
                 quote(code, safe="")
             )
         )
-        indexes = set()
+        rows = []
         for line in data.decode("utf-8", errors="ignore").splitlines():
-            match = re.fullmatch(r"channels\[\d+\]=(\d+)", line.strip())
+            match = re.fullmatch(r"channels\[(\d+)\]=(\d+)", line.strip())
             if match:
-                indexes.add(int(match.group(1)))
-        return indexes
+                rows.append((int(match.group(1)), int(match.group(2))))
+        return event_indexes_from_rows(code, rows)
 
     @asynccontextmanager
     async def _request_slot(self):
@@ -8030,12 +8666,7 @@ class DahuaClient:
                 if write_lock is not None:
                     await write_lock.acquire()
                 try:
-                    auth = DigestAuth(
-                        self._username,
-                        self._password,
-                        self._session,
-                        self._digest_state,
-                    )
+                    auth = self._digest_auth()
                     try:
                         # Both ways this can refuse, caught in one place. The
                         # camera in #1176 answers every authenticated CGI call
@@ -8049,6 +8680,7 @@ class DahuaClient:
                         # `response.text()` raises in none of them. Catching
                         # only around `raise_for_status`, as this did, left the
                         # fallback below unreachable for that camera.
+                        self._note_request(url)
                         response = await auth.request("GET", url)
                         response.raise_for_status()
                     except aiohttp.ClientResponseError as cgi_error:
@@ -8062,6 +8694,12 @@ class DahuaClient:
                         # (#1176). Either way this device's config has to come from
                         # somewhere else, which is why both land on the one memo.
                         unreadable = refusal_is_mangled_framing(cgi_error)
+                        if unreadable and _is_read(url):
+                            # For `reboot()`, which has to know this before it
+                            # sends anything. A read only: an unreadable answer
+                            # to a write or to the reboot itself is exactly the
+                            # case that set is there to keep out.
+                            _HOST_CGI_UNREADABLE.add(self._device)
                         # A write is the other half of #1176, and it is a
                         # different question: a read that cannot be read has
                         # told us nothing, while a write that cannot be read

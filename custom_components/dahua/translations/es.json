@@ -94,6 +94,9 @@
             "http_service_off": "El dispositivo está encendido y responde mediante su protocolo Dahua, pero no ofrece HTTP en ese puerto y la integración no puede acceder a su API. Lo más probable es que el servicio web esté desactivado: activa HTTP y CGI en System, luego Security o Safety y después System Service.",
             "unknown": "No se pudo agregar la cámara. Consulta el registro de Home Assistant para ver el motivo."
         },
+        "create_entry": {
+            "default": "El dispositivo se ha agregado.\n\nSi esta integración te resulta útil, una ⭐ en [GitHub]({repository_url}) ayuda a que otras personas la encuentren."
+        },
         "abort": {
             "single_instance_allowed": "Solo se permite una instancia.",
             "already_configured": "Esa cámara y ese canal ya están agregados. Para cambiar la dirección o el puerto, usa Configurar en la entrada existente. Para cambiar la contraseña, usa la reautenticación en lugar de agregarla otra vez.",
@@ -108,7 +111,7 @@
                 "data": {
                     "auto_detect_channel": "Detectar índice de canal automáticamente (desactívalo si la captura HTTP en channel=0 funciona, pero RTSP solo transmite en channel=1)",
                     "use_rpc2": "Leer la configuración mediante una sesión RPC2 por dispositivo (reduce los accesos registrados en el equipo; déjalo desactivado si no tienes claro si usarlo)",
-                    "poll_video_motion": "Consultar el estado de movimiento si el grabador no envía eventos VideoMotion (una solicitud por grabador)",
+                    "poll_video_motion": "Consultar el estado de movimiento si el grabador no envía eventos VideoMotion (una solicitud por grabador cada 2 segundos)",
                     "events": "Eventos a los que suscribirse",
                     "scan_interval": "Segundos entre consultas al dispositivo (no afecta a los eventos)",
                     "nvr_active_deterrence": "Activar controles de disuasión activa del NVR",
@@ -381,8 +384,17 @@
             }
         },
         "select": {
-            "encode_audio_source": {
-                "name": "Fuente de audio formato {format_type} {format_index}"
+            "encode_audio_source_main": {
+                "name": "Fuente de audio principal"
+            },
+            "encode_audio_source_main_format": {
+                "name": "Fuente de audio principal formato {format_index}"
+            },
+            "encode_audio_source_sub": {
+                "name": "Fuente de audio secundario"
+            },
+            "encode_audio_source_sub_n": {
+                "name": "Fuente de audio secundario {stream_index}"
             },
             "security_light": {
                 "name": "Luz Seguridad"
@@ -466,8 +478,17 @@
             }
         },
         "switch": {
-            "encode_audio": {
-                "name": "Audio formato {format_type} {format_index}"
+            "encode_audio_main": {
+                "name": "Audio principal"
+            },
+            "encode_audio_main_format": {
+                "name": "Audio principal formato {format_index}"
+            },
+            "encode_audio_sub": {
+                "name": "Audio secundario"
+            },
+            "encode_audio_sub_n": {
+                "name": "Audio secundario {stream_index}"
             },
             "motion_detection": {
                 "name": "Detección Movimiento"

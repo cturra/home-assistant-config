@@ -92,6 +92,7 @@ from .const import (
     UPDATE,
     TIME,
     TEXT,
+    DOORBELL_CHIME_OPTION_BY_TYPE,
     EXPOSURE_ANTI_FLICKER_OPTION_BY_VALUE,
     EXPOSURE_ANTI_FLICKER_VALUE_BY_OPTION,
     EXPOSURE_COMPENSATION_MAX,
@@ -126,7 +127,9 @@ from .host import (
     _host_stream,
     _release_connector,
     _release_host_stream,
+    async_alarm_input_carrier,
     async_device_is_zero_indexed,
+    async_refresh_host_subscription,
     async_record_host_auth_refusal,
     async_record_host_failure,
     async_record_host_success,
@@ -147,6 +150,27 @@ _LOGGER: logging.Logger = logging.getLogger(__package__)
 # config entry with ConfigEntryNotReady. One slow capability check took the
 # device down and Home Assistant retried it forever. See #594 and #631.
 PROBE_FAILED = (ClientError, TimeoutError)
+
+
+def probe_failure_is_temporary(exception) -> bool:
+    """Whether a failed probe is the device failing, not the device saying no.
+
+    A timeout or a dropped connection has no status and always was. A 5xx is
+    the same thing with a status on it: the device took the question and broke
+    answering it, which says nothing about whether it has the table. 501 is
+    the exception, because that is how a device says an endpoint is not there
+    (`CONFIG_CGI_ABSENT`). 408 and 429 are it asking to be asked later.
+
+    Everything else with a status is an answer: 403 is the account's rights,
+    400 and 404 are a table or a path the device does not serve.
+    """
+    status = getattr(exception, "status", None)
+    if status is None:
+        return not getattr(exception, "answered", False) and (
+            getattr(exception, "code", None) is None
+        )
+    return status in (408, 429) or (status >= 500 and status != 501)
+
 
 # How many later polls will re-ask a capability question the device never
 # answered. Silence is not an answer (#1057), but it cannot be chased for ever
@@ -194,6 +218,12 @@ EVENT_NOTIFY_ENABLE = "table.DisableEventNotify.Enable"
 # and T2UServer is a different feature: turning that one off does not stop a
 # DMSS call (#591).
 CLOUD_CONNECTION_ENABLE = "table.VSP_PaaS.Enable"
+
+# The keys the doorbell chime select reads (#1258), and the first is the one
+# its probe judges on. Unindexed, measured on an AD410: a doorbell has one
+# chime output, and `table.ExternalDoorBell.Type=1` is the whole address.
+DOORBELL_CHIME_TYPE = "table.ExternalDoorBell.Type"
+DOORBELL_CHIME_TIME = "table.ExternalDoorBell.Time"
 
 # The one key the AI tour switch reads, per channel. IntelliTour is indexed by
 # channel and a channel with no tour plan is reported as a null row rather than
@@ -1501,6 +1531,14 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
     # On the class for the same reason as the line above.
     _supports_cloud_connection: bool = False
 
+    # Whether this doorbell reports the key the chime select reads (#1258).
+    # On the class for the same reason as the line above.
+    _supports_doorbell_chime: bool = False
+
+    # Whether the device said it has an audio output (#177). On the class for
+    # the same reason as the line above.
+    _supports_audio_output: bool = False
+
     # Whether THIS CHANNEL reports the key the AI tour switch reads. Per
     # channel rather than per device: a dual sensor camera carries the tour on
     # its PTZ channel only. On the class for the same reason as the line above.
@@ -1624,6 +1662,8 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         self._supports_disarming_linkage = False
         self._supports_event_notifications = False
         self._supports_cloud_connection = False
+        self._supports_doorbell_chime = False
+        self._supports_audio_output = False
         self._supports_intelli_tour = False
         # What the device's own cloud OTA check last found, read from its
         # _DHCloudUpgrade_ config table. Reading it is local; see
@@ -2429,20 +2469,41 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         table has landed. A switch and a select that found no row then would
         never be created, and nothing would ask a second time.
 
-        Judged on what came back, not on whether it raised. `async_get_config`
-        turns a `ClientResponseError` into {}, and a 200 carrying rows for
-        other channels is the device answering about this one as well. Both are
-        the device saying no and `_note_probe_answered` stops them being asked
-        again. Only silence leaves the question open.
+        Three answers, and the read is the strict one so they can be told
+        apart (`async_get_config` would hand all of them back as {}):
+
+        - **The device said no.** A 403 is the account's rights and a 400 is a
+          table it does not serve; a 200 carrying no rows, or rows only for
+          other channels, is the same. Recorded as answered and not asked
+          again, and the poll does not read the table.
+        - **The device failed to answer.** A timeout, or a 5xx: see
+          `probe_failure_is_temporary`. The question stays open, and
+          `_async_retry_unanswered_capabilities` asks again on later polls, up
+          to `MAX_CAPABILITY_RETRIES`. Until one of those is answered the poll
+          does not read the table either.
+        - **Rows.** Supported, and the poll reads it.
+
+        The middle one is rroller's review of #1243: a 500 at setup followed by
+        a good table left neither the poll nor the retry able to ask for it,
+        because the 500 had been filed with the refusals.
         """
         try:
-            table = await self.client.async_get_smart_motion_detection()
+            table = await self.client.async_probe_smart_motion_detection()
         except PROBE_FAILED as probe_error:
             self._note_probe_refusal("smart_motion_detect", probe_error)
+            if probe_failure_is_temporary(probe_error):
+                # A status makes `_note_probe_refusal` call it an answer. This
+                # one is not, so it stays among the questions still open.
+                self._probe_refusals["smart_motion_detect"]["answered"] = False
             self._supports_smart_motion_detection = False
             return False
         self._note_probe_answered("smart_motion_detect")
-        self._supports_smart_motion_detection = True
+        # Only a table with rows in it. Taking an empty answer as support
+        # meant the poll asked for a table it had been refused, every poll,
+        # for days (#1235). A row for any channel still counts, as before:
+        # which channel's row is this one's is decided per channel by
+        # `supports_smart_motion_detection`.
+        self._supports_smart_motion_detection = bool(smart_motion_row_indices(table))
         if getattr(self, "data", None) is None:
             self.data = {}
         self.data.update(table)
@@ -2548,6 +2609,105 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         """Whether a cloud table turned up that was missed at setup."""
         already = self._supports_cloud_connection
         return await self._async_probe_cloud_connection() and not already
+
+    async def _async_probe_doorbell_chime(self) -> bool:
+        """Ask a doorbell for its chime table, and judge on the key (#1258).
+
+        Only a doorbell is asked. Nothing else has a chime to silence, and
+        the table is absent from the two other devices measured, a
+        DHI-NVR5464 (403 `Authority:check failure`) and a VTO2000A (500
+        `Error`), so asking every camera and every recorder channel would buy
+        a refusal each. `async_get_config` turns either into {}, which is why
+        the judgment is on the key the select reads rather than on whether
+        the read raised. Measured with the key on an AD410 by @prashker.
+        """
+        if not self.is_doorbell():
+            self._supports_doorbell_chime = False
+            return False
+        try:
+            table = await self.client.async_get_external_doorbell()
+        except PROBE_FAILED as probe_error:
+            self._note_probe_refusal("doorbell_chime", probe_error)
+            self._supports_doorbell_chime = False
+            return False
+        self._note_probe_answered("doorbell_chime")
+        self._supports_doorbell_chime = DOORBELL_CHIME_TYPE in table
+        _LOGGER.debug(
+            "Device supports a doorbell chime select=%s",
+            self._supports_doorbell_chime,
+        )
+        return self._supports_doorbell_chime
+
+    async def _async_retry_doorbell_chime(self) -> bool:
+        """Whether a chime table turned up that was missed at setup."""
+        already = self._supports_doorbell_chime
+        return await self._async_probe_doorbell_chime() and not already
+
+    def _talk_follows_the_audio_output(self) -> bool:
+        """Whether this device is one whose own answer decides the talk button.
+
+        A camera Home Assistant talks to directly, and nothing else:
+
+        * a doorbell is offered talking already, without being asked.
+        * a recorder answers the question for its own audio output, which
+          says nothing about the camera behind a channel. Whether talking
+          reaches a channel's camera through a recorder has not been measured.
+        * an indoor monitor has not been measured either.
+        """
+        return not (
+            self.is_doorbell()
+            or self.uses_recorder_deterrence()
+            or self.is_indoor_monitor()
+        )
+
+    async def _async_probe_audio_output(self) -> bool:
+        """Ask a directly connected camera whether it has an audio output (#177).
+
+        Home Assistant's talk button sends audio on the RTSP backchannel, and
+        was offered on doorbells only. Measured by @kmich on two cameras: the
+        one that answers `result=1` here (a DH-IPC-HDW3549H-AS-PV, which has a
+        speaker) describes a `sendonly` audio track when asked for the
+        backchannel, and the one that answers `result=0` (an
+        IPC-HDW2549TM-S-IL, microphone only) answers 404 to the same request.
+        So the answer agrees with the transport on both.
+
+        Judged on the number, not on whether the read raised. Only a device
+        `_talk_follows_the_audio_output` names is asked, so nothing else pays
+        a request for it.
+        """
+        if not self._talk_follows_the_audio_output():
+            self._supports_audio_output = False
+            return False
+        try:
+            count = await self.client.async_get_audio_output_count()
+        except PROBE_FAILED as probe_error:
+            self._note_probe_refusal("audio_output", probe_error)
+            if probe_failure_is_temporary(probe_error):
+                # A status makes `_note_probe_refusal` call it an answer. A
+                # 503 is the camera failing, not the camera saying it has no
+                # output, so the question stays open and a later poll asks
+                # again. Filed as an answer, the button stayed away until a
+                # reload (rroller's review of #1250).
+                self._probe_refusals["audio_output"]["answered"] = False
+            self._supports_audio_output = False
+            return False
+        self._note_probe_answered("audio_output")
+        self._supports_audio_output = bool(count) and count > 0
+        _LOGGER.debug(
+            "Device says it has %s audio outputs, so talking is offered=%s",
+            count,
+            self._supports_audio_output,
+        )
+        return self._supports_audio_output
+
+    async def _async_retry_audio_output(self) -> bool:
+        """Whether an audio output turned up that was missed at setup.
+
+        Builds no entity. The camera reads `supports_talking` again after
+        every poll, so the button appears on the stream that already exists.
+        """
+        already = self._supports_audio_output
+        return await self._async_probe_audio_output() and not already
 
     async def _async_probe_intelli_tour(self) -> bool:
         """Ask for the tour table, and judge on this channel's own row.
@@ -3531,11 +3691,18 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
 
                 # A recorder has disks worth a health sensor; nothing else does.
                 # Read them once here so the disk sensors can be enumerated, then
-                # refresh slowly in the poll below (#745).
+                # refresh slowly in the poll below (#745). Called unconditionally
+                # because the recorder gate is inside it now, so the retry below
+                # applies the same one.
+                await self._async_refresh_storage()
                 if self.is_recorder_host():
-                    await self._async_refresh_storage()
                     await self._async_refresh_remote_devices()
-                    await self._async_probe_alarm_inputs()
+
+                # Outside that block, because the probe applies the same gate
+                # itself and the retry has to apply it too. @rroller's third
+                # finding on #1201: a gate the retry does not share is a
+                # capability the retry cannot find.
+                await self._async_probe_alarm_inputs()
 
                 # The processor and memory describe the box, not the
                 # channel. Every channel probes and polls for them, and the
@@ -3610,6 +3777,10 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
                 # and the retry cannot come to disagree about what the device
                 # said (#1057).
                 await self._async_probe_alarm_output()
+                # Only the camera platform reads it, and only a directly
+                # connected camera is asked; see the probe.
+                if self._wanted_by(CAMERA):
+                    await self._async_probe_audio_output()
                 await self._async_probe_disarming_linkage()
                 await self._async_probe_event_notifications()
                 # Host wide rather than per channel, and only the switch
@@ -3874,6 +4045,9 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
                 # white-light override (#1204: nine scenes, three profiles).
                 if self._wanted_by(SELECT):
                     await self._async_probe_lighting_schemes()
+                    # A doorbell's chime (#1258). The probe asks only a
+                    # doorbell, so a camera or a recorder costs nothing.
+                    await self._async_probe_doorbell_chime()
 
                 # Checking privacy mode (LeLensMask) support. This is RPC2 only and many models lack it.
                 # Deliberately broader than PROBE_FAILED: a camera without LeLensMask answers with an
@@ -4116,6 +4290,8 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
                 coros.append(
                     asyncio.ensure_future(self._async_fetch_cloud_connection())
                 )
+            if self._supports_doorbell_chime and self._wanted_by(SELECT):
+                coros.append(asyncio.ensure_future(self._async_fetch_doorbell_chime()))
             if self._supports_intelli_tour and self._wanted_by(SWITCH):
                 coros.append(asyncio.ensure_future(self._async_fetch_intelli_tour()))
             if self.supports_alarm_output() and self._wanted_by(SWITCH):
@@ -5153,15 +5329,22 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         `event_is_momentary` is how the sensor knows to expire one, and a Pulse
         has no Stop coming by design.
         """
+        return [(code, self._channel) for code in self.latched_event_starts()]
+
+    def latched_event_starts(self) -> dict:
+        """The same events as `latched_events`, each with the time its Start
+        arrived, so the host can tell one latch from the next (#1235). A new
+        Start for the same code is a new latch even if no Stop came between.
+        """
         suffix = "-{0}".format(self._channel)
-        latched = []
+        latched = {}
         for key, started in self._dahua_event_timestamp.items():
             if not started or not key.endswith(suffix):
                 continue
             code = key[: -len(suffix)]
             if not code or self.event_is_momentary(code):
                 continue
-            latched.append((code, self._channel))
+            latched[code] = started
         return latched
 
     def get_event_details(self, event_name: str) -> dict:
@@ -5497,6 +5680,26 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
             "HCVR",
         }
 
+    async def _async_retry_storage(self) -> bool:
+        """Whether a recorder's disks turned up that were missed at setup.
+
+        Returns True only on the refresh that first finds them, which is what
+        tells the platform to build the sensors. A recorder that already has
+        them is the hourly refresh's business, not this one's, and asking here
+        would be a second read in the same poll.
+
+        No carrier rule, unlike the alarm terminals next door: a disk sensor's
+        unique id is the box's serial and the disk's name, so two channels
+        finding the same four disks build the same four ids and the watcher
+        drops the second set. What the disks are read from is shared per device
+        for a few seconds as well, so sixteen channels retrying together make
+        one request between them.
+        """
+        if self._storage_disks:
+            return False
+        await self._async_refresh_storage()
+        return bool(self._storage_disks)
+
     async def _async_refresh_storage(self) -> None:
         """Read the recorder's disks, slowly.
 
@@ -5504,15 +5707,51 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         already complain about, so this is called once at setup and then at most
         hourly rather than on every poll (#745). A failure leaves the last known
         disks in place rather than blanking the sensors.
+
+        The recorder gate is in here rather than at the setup call site, which
+        is @rroller's third finding on #1201: setup and the retry then apply
+        one judgment instead of two that can come to disagree.
         """
+        if not self.is_recorder_host():
+            # Nothing recorded, deliberately, and that includes a box whose
+            # class answer has not arrived. `is_recorder_host` is also false
+            # for every camera, and filing a pending question here would chase
+            # each of them for three polls over disks it does not have. The
+            # class arriving late is the device-class retry's scope, and what
+            # it cannot rebuild is in its own log line.
+            return
+
+        # Recorded only while the capability is still undecided. This method is
+        # the hourly refresh as well as the probe, and an hourly timeout on a
+        # recorder whose disks are already on screen is not an unanswered
+        # question: filing it as one would spend the retry budget, report the
+        # probe as unanswered in the dump, and hold the leftover-rows gate shut
+        # (#1114, #1125) over a read whose answer is already an entity.
+        probing = not self._storage_disks
         try:
             raw = await self.client.async_get_storage_device_info()
-        except Exception:  # pylint: disable=broad-except
+        except Exception as exception:  # pylint: disable=broad-except
             _LOGGER.debug(
                 "Storage device probe failed on %s", self._address, exc_info=True
             )
+            if probing:
+                self._note_probe_refusal("storage", exception)
             return
+        if probing:
+            # It came back, so the question is settled whatever it said. A
+            # recorder with no disk in it answers exactly this, and that is an
+            # answer rather than something to keep asking for.
+            self._note_probe_answered("storage")
         self._storage_disks = parse_storage_disks(raw)
+        # Stamped here, against the read that the hour is counted for, and not
+        # at the end of the method. What follows is optional and raises on a
+        # device with RPC2 switched off, which is the default, so a `return`
+        # below this line used to leave the stamp at 0.0 for ever: the gate in
+        # the poll is `now - stamp >= 3600`, which is then true on every
+        # refresh, and the one read an hour #745 asked for became one read a
+        # poll. Whether the hardware detail arrived says nothing about when
+        # the disks were last read.
+        self._storage_last_refresh = time.time()
 
         # What those disks are, which only RPC2 answers. Entirely optional: a
         # recorder with RPC2 off keeps the state and capacity it already had.
@@ -5528,7 +5767,6 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
             detail = details.get(disk.get("name"))
             if detail:
                 disk.update(detail)
-        self._storage_last_refresh = time.time()
 
     async def _async_check_video_motion_is_pushed(self) -> None:
         """Hand the question to the host stream, which owns the evidence.
@@ -5550,13 +5788,14 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         """The recorder's disks, for the diagnostic disk sensors to read (#745)."""
         return list(self._storage_disks)
 
-    async def _async_probe_alarm_inputs(self) -> None:
+    async def _async_probe_alarm_inputs(self, only_if_unclaimed: bool = False) -> bool:
         """Ask once whether this box has alarm input terminals of its own (#1090).
 
         Host level, like the disks: `Alarm` and `alarm.cgi` take no channel, so
-        this runs on whichever coordinator reaches it first and the rest of the
-        host leaves it alone. binary_sensor.py picks the lowest channel that
-        answered, the same arrangement the disk sensors use.
+        every channel asks, the client shares the answer per device, and
+        binary_sensor.py gives the entities to the lowest channel that found
+        terminals. `host.py` routes `AlarmLocal` by the same rule, and the two
+        have to agree.
 
         Judged on what came back, not on whether it raised: `async_get_config`
         swallows a `ClientResponseError` and returns `{}`, and a device answers
@@ -5566,19 +5805,57 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         The current state is read here too. Without it a restart while a door
         is held open shows the sensor off until the next edge, and an edge may
         be hours away.
+
+        Returns whether terminals are held, for the retry below. The two
+        refusals it records are the reason the retry can find them at all: a
+        probe that caught everything into a debug line was neither re-asked
+        nor visible in the dump, which is the last of the three I listed on
+        #1213.
+
+        `only_if_unclaimed` is for that retry, and it is checked here rather
+        than by the caller because here is the one place with no await between
+        the check and the adoption. Every channel adopting at setup is
+        deliberate and harmless, since both the platform and `host.py` then
+        take the lowest of them and agree; adopting after the entities exist is
+        not, because the lowest can change and the entities cannot follow.
         """
+        if not self.is_recorder_host():
+            # Nothing recorded, deliberately, and that includes a box whose
+            # class answer has not arrived. Recording the question as open
+            # there would have every camera whose class probe timed out chased
+            # for a table it does not have, and would take away the
+            # per-channel AlarmLocal sensor it keeps today, because the
+            # platform reads a pending answer as terminals still to come.
+            #
+            # So a recorder whose class answers late still never asks this.
+            # That is the device-class retry's scope rather than this one's:
+            # the disks, the remote devices and the host device are all
+            # decided in the same block from the same flag and all wait for a
+            # reload (`uses_separate_host_device`).
+            return False
         try:
             slots = await self.client.async_get_alarm_input_slots()
             raw = await self.client.async_get_alarm_input_config()
-        except Exception:  # pylint: disable=broad-except
+        except Exception as exception:  # pylint: disable=broad-except
+            self._note_probe_refusal("alarm_inputs", exception)
             _LOGGER.debug(
                 "Alarm input probe failed on %s", self._address, exc_info=True
             )
-            return
+            return False
 
+        # The box answered. Whether it listed terminals or not, the question is
+        # settled and nothing should keep asking it.
+        self._note_probe_answered("alarm_inputs")
         inputs = parse_alarm_inputs(raw)
         if not inputs:
-            return
+            return False
+        if only_if_unclaimed:
+            carrier = async_alarm_input_carrier(self._address)
+            if carrier is not None and carrier is not self:
+                # Another channel got there while this read was in the air.
+                # Two retries really can be in flight at once, so a check made
+                # before the read is a check both of them pass.
+                return False
 
         # `getInSlots` and the table disagreeing is not fatal: the table is the
         # thing entities are built from, so it decides, and the slot count only
@@ -5586,6 +5863,64 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         self._alarm_input_slots = slots or (max(entry["index"] for entry in inputs) + 1)
         self._alarm_inputs = inputs
         await self._async_refresh_alarm_input_state()
+        return True
+
+    async def _async_retry_alarm_inputs(self) -> bool:
+        """Whether this box's alarm terminals turned up that setup never got.
+
+        **Only if nobody on the host carries them yet**, which is the one rule
+        that keeps the entities and the events on the same coordinator. The
+        carrier is the lowest channel that found terminals, `host.py` picks it
+        per event, and binary_sensor.py gave the entities to the same one at
+        setup. Let a lower channel adopt them afterwards and the carrier moves
+        while the entities stay where they were created, under a unique id
+        taken from the box's serial: `AlarmLocal` then arrives at a
+        coordinator with no sensors on it and the terminals go quiet for good.
+
+        Recorded as answered in that case rather than left pending. The
+        question this name stands for is whether the box's terminals have been
+        found, and they have; both readers of the unanswered set want that
+        answer, the retry so it stops asking and the leftover-rows card so it
+        stops waiting for an entity that already exists.
+
+        Asked through the host, because that is what routes the event. The
+        platform applies the same rule over the entry's coordinators instead,
+        which is the same set for one entry per device and not for two entries
+        on one address; that gap is older than this and is not closed here.
+        """
+        carrier = async_alarm_input_carrier(self._address)
+        if carrier is not None and carrier is not self:
+            self._note_probe_answered("alarm_inputs")
+            return False
+        # Again inside the probe, at the adoption itself. This one saves the
+        # read on the other eleven channels of a recorder; that one is the one
+        # that holds when two of them are reading at the same moment.
+        already = bool(self._alarm_inputs)
+        adopted = await self._async_probe_alarm_inputs(only_if_unclaimed=True)
+        if already:
+            return False
+        if not adopted:
+            # ⚠ A late "no" changes the entity set too (@rroller on #1218).
+            # While this channel's question was open, its own `AlarmLocal`
+            # sensor was held back so the host terminals could not arrive
+            # beside it. Now the box has said it has none, or refused the
+            # table with a status, the question is closed and nobody carries
+            # terminals, so that sensor is due -- and only an announcement
+            # makes the platform build it. Returning False here left it absent
+            # until a reload. Still silent, or another channel carrying them,
+            # is not this.
+            return (
+                "alarm_inputs" not in self.probes_that_did_not_answer()
+                and async_alarm_input_carrier(self._address) is None
+            )
+        # The subscription is host level too: `_union` adds `AlarmLocal` only
+        # where a carrier exists, so a host where no channel selected it was
+        # not subscribed to the code these sensors are built for. Re-attaching
+        # picks it up, and the re-attach re-reads the terminal state on its
+        # own. A no-op when the set has not changed, and when this host has no
+        # stream at all: a channel with no events selected never registers.
+        async_refresh_host_subscription(self._address)
+        return True
 
     async def _async_refresh_alarm_input_state(self) -> None:
         """Seed the alarm input sensors from the device's current state.
@@ -5943,6 +6278,35 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         if value is None:
             value = (getattr(self, "data", None) or {}).get(CLOUD_CONNECTION_ENABLE)
         return None if value is None else {CLOUD_CONNECTION_ENABLE: value}
+
+    async def _async_fetch_doorbell_chime(self) -> dict | None:
+        """Poll the doorbell's chime, keeping the two keys the select reads.
+
+        Wrapped for the reason every read here is: the gather has no
+        `return_exceptions`, so one refused read would fail the whole refresh
+        (#1006, #1024). A read that says nothing carries the previous answer,
+        so a momentary refusal does not show the chime as unknown.
+        """
+        try:
+            table = await self.client.async_get_external_doorbell()
+        except Exception as exception:  # pylint: disable=broad-except
+            _LOGGER.debug(
+                "Could not read the doorbell chime on %s",
+                self._address,
+                exc_info=exception,
+            )
+            table = {}
+        source = (
+            table
+            if DOORBELL_CHIME_TYPE in table
+            else (getattr(self, "data", None) or {})
+        )
+        kept = {
+            key: source[key]
+            for key in (DOORBELL_CHIME_TYPE, DOORBELL_CHIME_TIME)
+            if key in source
+        }
+        return kept or None
 
     async def _async_fetch_intelli_tour(self) -> dict | None:
         """Poll this channel's tour flag, and keep nothing else from the table.
@@ -7055,11 +7419,66 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
             # because some indoor monitors do have a camera and this says
             # nothing about those.
             return False
+        if self._lists_emitters_without_infrared():
+            return False
         return (
             "-AS-PV" not in self.model
             and "-AS-NI" not in self.model
             and "LED-S2" not in self.model
         )  # IPC-HFW2439SP-SA-LED-S2 also has no infrared light
+
+    def _lists_emitters_without_infrared(self) -> bool:
+        """Whether this channel lists its lights and infrared is not among them.
+
+        The infrared half of #1094. An IPC-Color4K-X has no infrared emitter,
+        matches none of the model strings below, and so got an Infrared light
+        and an Infrared Mode select that drive nothing. Its Lighting_V2 table,
+        which the poll already reads, says so on two firmwares (2.840...28.R
+        and 35.R): one row, `LightType=WhiteLight`, with NearLight and
+        FarLight banks, and no InfraredLight row at all. `getCapsEx` agrees,
+        `LightTypeComplex: ["WhiteLight"]`, but that needs three RPC2 calls
+        and `ConfigVersion: 2` firmware, and this needs nothing.
+
+        **Withdrawn only where the table names a real emitter.** A row counts
+        when it is `InfraredLight` or `WhiteLight` and carries a brightness
+        bank. Measured on a DHI-NVR5464-16P-EI against `LightTypeComplex`,
+        that test agreed on all 36 such rows, while `LightType` alone names
+        stubs for emitters that are not fitted (see `_declares_a_white_light`).
+        `AIMixLight` is excluded: it is the Smart Dual Light composite, has no
+        bank of its own and says nothing about which emitters exist.
+
+        So a device that names no lights, or only stub or composite rows,
+        keeps the model-name answer it has always had. That is not the same
+        rule as the white light's, which withdraws on any named row: absence
+        of an infrared row is only believed from a table that demonstrably
+        lists the emitters that are there.
+
+        **Every profile of the channel, not the first.** The table is
+        `[channel][profile][light]`, and a profile lists the lights it uses.
+        A channel whose profile 0 holds only the white emitter and whose
+        profile 1 holds the infrared one has an infrared emitter, and
+        `infrared_v2_row` finds and drives that row whenever profile 1 is the
+        live one. So the rows are taken from the keys that are there, whatever
+        their profile or index, and one banked infrared row anywhere in the
+        channel keeps the controls.
+        """
+        data = getattr(self, "data", None) or {}
+        if not data:
+            return False
+        prefix = "table.Lighting_V2[{0}][".format(self._channel)
+        emitters = set()
+        for key, light in data.items():
+            if light not in (INFRARED_LIGHT, WHITE_LIGHT):
+                continue
+            if not key.startswith(prefix) or not key.endswith("].LightType"):
+                continue
+            row = key[: -len("LightType")]
+            if any(
+                "{0}{1}[0].Light".format(row, bank) in data
+                for bank in LIGHT_BRIGHTNESS_BANKS
+            ):
+                emitters.add(light)
+        return bool(emitters) and INFRARED_LIGHT not in emitters
 
     def supports_floodlightmode(self) -> bool:
         """Returns true if this camera supports floodlight mode"""
@@ -7245,6 +7664,18 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         """
         return getattr(self, "_supports_channel_scoped_illuminator", False)
 
+    def motion_detection_was_read(self) -> bool:
+        """Whether the last poll carried this channel's motion detection setting.
+
+        It doesn't when the device refused `MotionDetect`. In #1235 an account
+        got 403 on that table on every poll, and the switch showed "off"
+        because the reader below treats a missing key as false, while the
+        camera kept pushing motion events. The switch asks this first so it
+        can say unknown instead. The reader itself stays a bool: the camera
+        entity and the event stream use it as a plain yes or no.
+        """
+        return "table.MotionDetect[{0}].Enable".format(self._channel) in self.data
+
     def is_motion_detection_enabled(self) -> bool:
         """Returns true if motion detection is enabled for the camera"""
         return (
@@ -7258,9 +7689,37 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         """Whether this device reports the key the cloud switch reads."""
         return self._supports_cloud_connection
 
+    def supports_talking(self) -> bool:
+        """Whether Home Assistant's talk button has somewhere to send audio.
+
+        A doorbell, as before. Otherwise a directly connected camera that said
+        it has an audio output. What the device is gets asked again here and
+        not only when the question was put: its class can arrive after setup,
+        and a device that then turns out to be a recorder must lose the button
+        its own audio output earned it.
+        """
+        if self.is_doorbell():
+            return True
+        return self._supports_audio_output and self._talk_follows_the_audio_output()
+
     def is_cloud_connection_enabled(self) -> bool:
         """Whether the device's cloud connection is switched on."""
         return str(self.data.get(CLOUD_CONNECTION_ENABLE, "")).lower() == "true"
+
+    def supports_doorbell_chime(self) -> bool:
+        """Whether this doorbell reports the key the chime select reads."""
+        return self._supports_doorbell_chime
+
+    def get_doorbell_chime(self) -> str | None:
+        """Which chime the doorbell rings, or None for a Type not measured.
+
+        None rather than a guess: a value no option writes would otherwise
+        show as one that was chosen.
+        """
+        value = (self.data or {}).get(DOORBELL_CHIME_TYPE)
+        if value is None:
+            return None
+        return DOORBELL_CHIME_OPTION_BY_TYPE.get(str(value).strip())
 
     def supports_intelli_tour(self) -> bool:
         """Whether this channel reports the key the AI tour switch reads."""
@@ -9130,7 +9589,9 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
 # smart motion detection, which gates a switch and the Sensitivity select
 # together, so a channel that lost that probe lost both of its controls.
 RETRYABLE_CAPABILITIES = {
+    "alarm_inputs": DahuaDataUpdateCoordinator._async_retry_alarm_inputs,
     "alarm_output": DahuaDataUpdateCoordinator._async_retry_alarm_output,
+    "audio_output": DahuaDataUpdateCoordinator._async_retry_audio_output,
     AUDIO_CONTROLS["microphone_volume"][
         3
     ]: DahuaDataUpdateCoordinator._async_retry_audio_input_volume,
@@ -9142,6 +9603,7 @@ RETRYABLE_CAPABILITIES = {
     ]: DahuaDataUpdateCoordinator._async_retry_audio_in_denoise,
     "coaxial_control": DahuaDataUpdateCoordinator._async_retry_coaxial_control,
     "cloud_connection": DahuaDataUpdateCoordinator._async_retry_cloud_connection,
+    "doorbell_chime": DahuaDataUpdateCoordinator._async_retry_doorbell_chime,
     "intelli_tour": DahuaDataUpdateCoordinator._async_retry_intelli_tour,
     "cloud_upgrade": DahuaDataUpdateCoordinator._async_retry_cloud_upgrade,
     "channel_title": DahuaDataUpdateCoordinator._async_retry_channel_title,
@@ -9155,6 +9617,7 @@ RETRYABLE_CAPABILITIES = {
     "profile_mode": DahuaDataUpdateCoordinator._async_retry_profile_mode,
     "profile_schedule": DahuaDataUpdateCoordinator._async_retry_profile_schedule,
     "smart_motion_detect": DahuaDataUpdateCoordinator._async_retry_smart_motion_detect,
+    "storage": DahuaDataUpdateCoordinator._async_retry_storage,
     "vth_phone_settings": DahuaDataUpdateCoordinator._async_retry_vth_phone_settings,
     # Spelled with a space because that is the name `_note_probe_refusal`
     # already records it under, and the registry is keyed by that name so a

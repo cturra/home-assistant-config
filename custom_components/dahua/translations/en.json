@@ -95,6 +95,9 @@
             "http_service_off": "The device is switched on and answering Dahua's own protocol, but nothing is serving HTTP on that port, so the integration cannot reach its API. Its web service is most likely switched off: turn on HTTP and CGI under System, then Security or Safety, then System Service.",
             "unknown": "Could not add the camera. The Home Assistant log has the reason."
         },
+        "create_entry": {
+            "default": "The device is added.\n\nIf this integration is useful to you, a \u2b50 on [GitHub]({repository_url}) helps other people find it."
+        },
         "abort": {
             "single_instance_allowed": "Only a single instance is allowed.",
             "already_configured": "That camera and channel are already added. To change its address or port use Configure on the existing entry, and to change its password use re-authentication, rather than adding it again.",
@@ -110,7 +113,7 @@
                     "auto_detect_channel": "Auto-detect channel index (disable if HTTP snapshot at channel=0 works but RTSP only streams on channel=1)",
                     "snapshot_channel_from_zero": "Number stills from zero (tick only if snapshot.cgi?channel=0 shows the FIRST camera and channel=1 shows the SECOND; leave off if both show the first camera)",
                     "use_rpc2": "Read configuration over one RPC2 session per device (fewer logins in the device's log; leave off if unsure)",
-                    "poll_video_motion": "Poll ordinary motion state when the recorder does not push VideoMotion events (one request per recorder)",
+                    "poll_video_motion": "Poll ordinary motion state when the recorder does not push VideoMotion events (one request per recorder every 2 seconds)",
                     "events": "Events to subscribe to",
                     "scan_interval": "Seconds between device polls (events are not affected)",
                     "nvr_active_deterrence": "Enable NVR active deterrence controls",
@@ -395,8 +398,17 @@
             }
         },
         "select": {
-            "encode_audio_source": {
-                "name": "{format_type} format {format_index} audio source"
+            "encode_audio_source_main": {
+                "name": "Main audio source"
+            },
+            "encode_audio_source_main_format": {
+                "name": "Main format {format_index} audio source"
+            },
+            "encode_audio_source_sub": {
+                "name": "Sub audio source"
+            },
+            "encode_audio_source_sub_n": {
+                "name": "Sub {stream_index} audio source"
             },
             "security_light": {
                 "name": "Security Light"
@@ -406,6 +418,14 @@
             },
             "day_night_mode": {
                 "name": "Day/Night Mode"
+            },
+            "doorbell_chime": {
+                "name": "Doorbell chime",
+                "state": {
+                    "mechanical": "Mechanical",
+                    "digital": "Digital",
+                    "none": "None"
+                }
             },
             "exposure_anti_flicker": {
                 "name": "Image exposure anti-flicker",
@@ -443,6 +463,13 @@
                 "name": "Camera for {vto} calls",
                 "state": {
                     "none": "None"
+                }
+            },
+            "vth_vto_ring_tone": {
+                "name": "Ring tone for {vto} calls",
+                "state": {
+                    "ring_1": "Ring 1 (default)",
+                    "ring_2": "Ring 2 (telephone)"
                 }
             },
             "infrared_mode": {
@@ -492,8 +519,17 @@
             "noise_filter": {
                 "name": "Noise filter"
             },
-            "encode_audio": {
-                "name": "{format_type} format {format_index} audio"
+            "encode_audio_main": {
+                "name": "Main audio"
+            },
+            "encode_audio_main_format": {
+                "name": "Main format {format_index} audio"
+            },
+            "encode_audio_sub": {
+                "name": "Sub audio"
+            },
+            "encode_audio_sub_n": {
+                "name": "Sub {stream_index} audio"
             },
             "motion_detection": {
                 "name": "Motion Detection"
@@ -611,6 +647,9 @@
         "ntp_server_could_not_be_set": {
           "message": "Could not set the NTP server on {device}. {reason}"
         },
+        "reboot_outcome_unknown": {
+            "message": "{device} answered the reboot request in a way that could not be read, so it is not known whether it is rebooting. Nothing further was sent. Check the device before pressing again."
+        },
         "audio_could_not_be_sent": {
             "message": "Could not play audio on {device}: {reason}"
         },
@@ -673,6 +712,9 @@
         },
         "vth_vto_ring_volume_ignored": {
             "message": "{device} accepted the ring volume for {vto} and did not store it. Some firmware answers a VTOInfo write with OK and ignores it."
+        },
+        "vth_vto_ring_tone_ignored": {
+            "message": "{device} accepted the ring tone for {vto} and did not store it. Some firmware answers a VTOInfo write with OK and ignores it."
         }
     },
     "issues": {

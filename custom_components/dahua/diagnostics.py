@@ -25,7 +25,7 @@ from homeassistant.helpers.device_registry import DeviceEntry
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 
-from . import dahua_utils, entry_coordinators
+from . import dahua_utils, entry_coordinators, request_tally
 from .const import (
     CONF_ADDRESS,
     CONF_AUTO_DETECT_CHANNEL,
@@ -436,8 +436,19 @@ def _stream_block(coordinator) -> dict[str, Any]:
             getattr(stream, "_all_events_for_unpushed_motion", None) or "untouched"
         ),
         "received_data": bool(getattr(stream, "_received_data", False)),
+        # Streams in a row that talked and then ended inside a minute (#1235).
+        # Above 3 the reconnects are being spaced out.
+        "short_streams_in_a_row": getattr(stream, "_consecutive_short_streams", 0),
+        # Short streams are only counted once one has lasted a minute, so a 0
+        # above with this false is a device that has never held one.
+        "has_held_a_stream": bool(getattr(stream, "_held_a_stream", False)),
         "last_attach_failed": bool(getattr(stream, "_failing", False)),
         "consecutive_failures": getattr(stream, "_consecutive_failures", 0),
+        # The task is still running while it waits, so task_running alone no
+        # longer tells a paused stream from a working one (#1235).
+        "waiting_for_credentials": bool(
+            getattr(stream, "_waiting_for_credentials", False)
+        ),
         # The stream borrows one channel's client. If that entry is unloaded the
         # stream moves, so knowing whether this entry is the one lending it explains
         # why a reload of a different channel disturbed this one.
@@ -784,6 +795,9 @@ def _host_block(
     uptime = _HOST_UPTIME_STATE.get(client_address or address or "", {})
 
     return {
+        # What this device has been asked, by name, over the last ten minutes
+        # and the last hour (#603). Names and counts only: see request_tally.py.
+        "requests": request_tally.summary(getattr(coordinator.client, "_device", None)),
         # Presence only, never the session id -- the same rule the digest state
         # is reported under.
         "rpc2_session_open": rpc2 is not None,

@@ -31,7 +31,16 @@
             }
         },
         "select": {
-            "encode_audio_source": {
+            "encode_audio_source_main": {
+                "default": "mdi:audio-input-rca"
+            },
+            "encode_audio_source_main_format": {
+                "default": "mdi:audio-input-rca"
+            },
+            "encode_audio_source_sub": {
+                "default": "mdi:audio-input-rca"
+            },
+            "encode_audio_source_sub_n": {
                 "default": "mdi:audio-input-rca"
             },
             "day_night_mode": {
@@ -39,6 +48,9 @@
             },
             "exposure_anti_flicker": {
                 "default": "mdi:flash"
+            },
+            "doorbell_chime": {
+                "default": "mdi:bell-ring-outline"
             },
             "lighting_scheme": {
                 "default": "mdi:lightbulb-auto"
@@ -93,7 +105,16 @@
             "noise_filter": {
                 "default": "mdi:filter"
             },
-            "encode_audio": {
+            "encode_audio_main": {
+                "default": "mdi:volume-high"
+            },
+            "encode_audio_main_format": {
+                "default": "mdi:volume-high"
+            },
+            "encode_audio_sub": {
+                "default": "mdi:volume-high"
+            },
+            "encode_audio_sub_n": {
                 "default": "mdi:volume-high"
             },
             "alarm": {

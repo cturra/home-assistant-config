@@ -26,7 +26,12 @@ from aiohttp import ClientError, ClientResponseError, TCPConnector
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
 
-from .client import clear_host_cache, rpc2_refusal_is_a_stale_login
+from .client import (
+    clear_host_cache,
+    credentials_acceptance_mark,
+    credentials_accepted_since,
+    rpc2_refusal_is_a_stale_login,
+)
 from .const import CONF_ADDRESS, CONF_PORT, CONF_USE_HTTPS, DOMAIN
 from .dahua_utils import parse_event
 from .rpc2 import Rpc2MethodRefused
@@ -54,15 +59,74 @@ EVENT_STREAM_HEALTHY_SECONDS = 60
 
 EVENT_STREAM_SHORT_RETRY_SECONDS = 10
 
+# A device that talks and then hangs up is working, so one short stream is
+# retried in EVENT_STREAM_SHORT_RETRY_SECONDS. But a device that does it every
+# time is shedding connections, and a fixed ten seconds is a fresh
+# authenticated connection every forty: 362 of them in four hours in #1235,
+# while the camera's user table filled. After this many short streams in a row
+# the wait doubles, to EVENT_STREAM_MAX_SHORT_RETRY_SECONDS. One stream that
+# lasts EVENT_STREAM_HEALTHY_SECONDS starts the count again.
+#
+# Counted only on a host that has held a stream that long at least once. #1235's
+# camera ran normally for hours before it began hanging up. Firmware that drops
+# every stream after a few seconds while healthy (the case #645 was written for)
+# never holds one, so it keeps the flat ten seconds and isn't left unwatched.
+EVENT_STREAM_SHORT_STREAMS_BEFORE_BACKOFF = 3
+
+# Lower than EVENT_STREAM_MAX_RETRY_SECONDS on purpose: these streams carry
+# events while they are up, so every second between them is events missed.
+# With #1235's thirty-second streams it cuts the reconnects to about a quarter
+# and keeps a stream up about a fifth of the time. A Stop missed in a gap is
+# still closed by the reconcile that runs before each reattach.
+EVENT_STREAM_MAX_SHORT_RETRY_SECONDS = 120
+
 # A stream that dies on contact will keep dying on contact: the device is
 # refusing us, not hiccuping. Asking again every sixty seconds forever is how a
 # device that ran out of connections stays out of connections, because each
 # attempt costs it another one. Back off instead, to this ceiling.
 EVENT_STREAM_MAX_RETRY_SECONDS = 600
 
+# How often a stream that has stopped offering refused credentials looks again
+# at whether its own account has since been let in. Only a dictionary is read,
+# never the device, so this costs the device nothing (#729, #1235). Short,
+# because a stream started while its host's budget is spent waits here too,
+# and that is every stream started by the reload after a reauth: its first
+# poll is what lets it in, and it should attach within seconds of that.
+EVENT_STREAM_AUTH_RECHECK_SECONDS = 5
+
 # A single CGI request returns every recorder channel currently in ordinary
 # motion. Two seconds matches the integration's existing RPC2 event poller.
 VIDEO_MOTION_POLL_SECONDS = 2
+
+# The longest the motion poll waits between attempts while they keep failing.
+# It doubles from the interval above to this and goes back at the first answer.
+# A poll that failed used to be asked again two seconds later for ever, which
+# against a device that is refusing or not answering is thirty requests a
+# minute to no purpose (#1182).
+VIDEO_MOTION_POLL_MAX_RETRY_SECONDS = 60
+
+# How long a latched event the device answered nothing about is left alone
+# before it is asked about again, for a code the device has never reported
+# (#1235). Doubling per empty answer for the same latch, to the ceiling.
+#
+# Not "never again", which is what this first was. An empty answer cannot tell
+# a code the endpoint does not cover from one that is covered and off right
+# now, and the difference shows later: the event comes on again with its Start
+# missed, the device reports it, and that is what proves the code, so the Stop
+# lost after it can be closed (rroller on #1238). The ceiling is the stream's
+# own hourly recycle, so a latch is asked about at least that often.
+EVENT_RECONCILE_RECHECK_SECONDS = 300
+EVENT_RECONCILE_MAX_RECHECK_SECONDS = 3600
+
+
+def unproven_latch_recheck_delay(empty_answers: int) -> float:
+    """Seconds to leave a latch alone after this many empty answers about it."""
+    doublings = min(max(0, empty_answers - 1), MAX_BACKOFF_DOUBLINGS)
+    return min(
+        EVENT_RECONCILE_RECHECK_SECONDS * (2**doublings),
+        EVENT_RECONCILE_MAX_RECHECK_SECONDS,
+    )
+
 
 # Camera uptime is host-wide. An NVR may have many config entries, one per
 # channel, but they all refer to the same physical recorder uptime.
@@ -194,7 +258,10 @@ def stream_lifetime(lived_seconds: float, received_data: bool) -> float:
 
 
 def event_stream_retry_delay(
-    lived_seconds: float, consecutive_failures: int = 0, received_data: bool = False
+    lived_seconds: float,
+    consecutive_failures: int = 0,
+    received_data: bool = False,
+    short_streams: int = 0,
 ) -> float:
     """How long to wait before re-attaching, given how long the stream lasted.
 
@@ -204,6 +271,12 @@ def event_stream_retry_delay(
     seconds of perfectly good events look identical by duration, and only the
     first should be backed off: the second is working, and backing it off to ten
     minutes is how a camera that still detects motion stops reporting any.
+
+    `short_streams` is how many streams in a row, this one included, talked and
+    then ended before EVENT_STREAM_HEALTHY_SECONDS. Past
+    EVENT_STREAM_SHORT_STREAMS_BEFORE_BACKOFF the short retry doubles, up to
+    EVENT_STREAM_MAX_SHORT_RETRY_SECONDS (#1235). The default of 0 keeps the
+    flat ten seconds for a caller that doesn't count.
     """
     if lived_seconds < 10 and not received_data:
         # Double per successive instant death, so a device that is refusing
@@ -214,7 +287,11 @@ def event_stream_retry_delay(
         )
         return jittered(min(backoff, EVENT_STREAM_MAX_RETRY_SECONDS))
     if lived_seconds < EVENT_STREAM_HEALTHY_SECONDS:
-        return jittered(EVENT_STREAM_SHORT_RETRY_SECONDS)
+        doublings = max(0, short_streams - EVENT_STREAM_SHORT_STREAMS_BEFORE_BACKOFF)
+        short = EVENT_STREAM_SHORT_RETRY_SECONDS * (
+            2 ** min(doublings, MAX_BACKOFF_DOUBLINGS)
+        )
+        return jittered(min(short, EVENT_STREAM_MAX_SHORT_RETRY_SECONDS))
     return 0.0
 
 
@@ -288,6 +365,30 @@ ISSUE_HTTP_DEAD_HTTPS_AVAILABLE = "http_dead_https_available_{0}"
 # discard a fresh counter. And an NVR has one config entry per channel, so the
 # count must be shared or eight channels of one box raise eight separate cards.
 _HOST_FAILURES: dict = {}
+
+# address -> how many times this host's refusal budget has been spent.
+#
+# Apart from the table above because that one is dropped whole by the first
+# success on the address, and this is for a reader that was not looking at the
+# time. The motion poll sleeps between its attempts, for up to a minute once it
+# has backed off, and a budget spent and cleared inside one sleep left it
+# nothing to see: `host_auth_budget_exhausted` was False before and False
+# after (rroller's review of #1251). A count that only goes up cannot be
+# missed that way.
+_HOST_AUTH_BUDGET_EXHAUSTIONS: dict = {}
+
+# Where the count of accepted requests stood (`credentials_acceptance_mark`)
+# the last time each address's budget was spent. Taken at the transition
+# itself, because a reader that was asleep cannot take it afterwards: a mark
+# sampled on waking is newer than an acceptance that came during the same
+# sleep, so the account that had already recovered was told to keep waiting
+# (rroller's second review of #1251). With the mark taken here, "accepted
+# since the budget was spent" can be answered by anyone, whenever they look,
+# and an acceptance from before the spending still does not count.
+_HOST_AUTH_BUDGET_EXHAUSTED_MARK: dict = {}
+
+# The codes whose `index` is an alarm input and not a video channel.
+ALARM_INPUT_EVENT_CODES = frozenset({"AlarmLocal", "_AlarmLocal_"})
 
 # Which (device, channel) pairs have already had a capability refusal reported, so a
 # recorder that refuses on every poll produces one warning rather than one per poll. It
@@ -607,6 +708,27 @@ def host_auth_budget_exhausted(address: str) -> bool:
 
 
 @callback
+def host_auth_budget_exhaustions(address: str) -> int:
+    """How many times this host's refusal budget has been spent so far.
+
+    Compare two readings: a difference means the budget was spent in between,
+    whether or not it still is.
+    """
+    return _HOST_AUTH_BUDGET_EXHAUSTIONS.get(normalize_address(address), 0)
+
+
+@callback
+def host_auth_budget_exhausted_mark(address: str) -> int | None:
+    """The acceptance mark at the moment this host's budget was last spent.
+
+    None for a host whose budget never has been. Hand it to
+    `credentials_accepted_since` to ask whether an account has been let in
+    since then.
+    """
+    return _HOST_AUTH_BUDGET_EXHAUSTED_MARK.get(normalize_address(address))
+
+
+@callback
 def async_record_host_auth_refusal(address: str, source: str = "") -> int:
     """Note that this host refused the credentials, and say how often it has.
 
@@ -644,7 +766,13 @@ def async_record_host_auth_refusal(address: str, source: str = "") -> int:
     by_source[source] = by_source.get(source, 0) + 1
     # The host's number is the worst any one source has seen, so the budget is
     # still spent once, host-wide, rather than once per channel.
+    before = state.get("auth_refusals", 0)
     state["auth_refusals"] = max(by_source.values())
+    if before < MAX_AUTH_REFUSALS <= state["auth_refusals"]:
+        _HOST_AUTH_BUDGET_EXHAUSTIONS[address] = (
+            _HOST_AUTH_BUDGET_EXHAUSTIONS.get(address, 0) + 1
+        )
+        _HOST_AUTH_BUDGET_EXHAUSTED_MARK[address] = credentials_acceptance_mark()
     return state["auth_refusals"]
 
 
@@ -653,6 +781,9 @@ def async_record_host_success(hass: HomeAssistant, address: str) -> None:
     """The device answered, so withdraw anything we said about it.
 
     Keyed by host: if any channel of an NVR replies, the box is up.
+
+    That is all it says. It is not proof that any particular account works:
+    see `_CREDENTIALS_ACCEPTED` in client.py for what is.
     """
     address = normalize_address(address)
     if _HOST_FAILURES.pop(address, None) is None:
@@ -776,6 +907,18 @@ class DahuaHostEventStream:
     # double the requests at a device that is already saying no.
     _tried_all_events = False
 
+    # Whether the stream is waiting for this host to accept its credentials
+    # again, having stopped offering them. Not the same as the task having
+    # ended, which is what the diagnostics used to show for it (#1235).
+    _waiting_for_credentials = False
+
+    # The count of successful polls when this stream's credentials were
+    # refused at the budget, or None when they have not been. Kept on the
+    # stream and not in the wait, because the task is restarted whenever the
+    # owner or the event list changes, and a new task must not offer what the
+    # old one had stopped offering.
+    _refused_since: int | None = None
+
     # Whether proof of missed motion has moved this stream onto codes=[All]
     # (#1202): None until it has, "active" while it is on [All] for that reason,
     # "failed" once [All] did not bring a VideoMotion either. Three states
@@ -783,6 +926,17 @@ class DahuaHostEventStream:
     # moved once and put back once, not flipped every hour for a day. See
     # `async_check_video_motion_is_pushed`.
     _all_events_for_unpushed_motion: str | None = None
+
+    # How many streams in a row talked and then ended before
+    # EVENT_STREAM_HEALTHY_SECONDS, which the short retry backs off on (#1235).
+    # A class default because the tests build streams without __init__.
+    _consecutive_short_streams = 0
+
+    # Whether this host has held one talking stream for
+    # EVENT_STREAM_HEALTHY_SECONDS. Until it has, short streams are not counted:
+    # a device that never holds one is firmware that hangs up early, not a
+    # device that has started shedding connections.
+    _held_a_stream = False
 
     # Which event codes this device's getEventIndexes endpoint has been seen to
     # report as active. Learned, because an empty answer is ambiguous -- see
@@ -793,6 +947,14 @@ class DahuaHostEventStream:
     # that an instance built without __init__ -- which the tests here do -- is
     # still correct.
     _codes_the_device_reports: set | None = None
+
+    # code -> (the latches asked about, as (channel, Start time); how many
+    # empty answers they have had; when to ask again), for a code the device
+    # has never reported. On a device that hangs up every 30 seconds, asking on
+    # every reconnect was two requests each time for hours (#1235), so the
+    # same latch is asked about again only after a wait that doubles. None on
+    # the class for the same reason as above.
+    _latches_asked_about: dict | None = None
 
     def __init__(self, hass: HomeAssistant, address: str) -> None:
         self._hass = hass
@@ -1264,6 +1426,22 @@ class DahuaHostEventStream:
         because a failing stream retries often, and this must not add load to a
         device that is already struggling.
 
+        **And asks about one unproven latch sparsely.** An empty answer for a
+        code this endpoint has never reported changes nothing, so asking on
+        every reconnect is load for no gain. Measured in #1235, on a camera
+        dropping its stream about every 30 seconds: two lost CrossLineDetection
+        Stops, with IVSRule_2 latched beside them, were asked about 238 times
+        each in under three hours, two requests on every reconnect. So the same
+        latch is asked about again only after `unproven_latch_recheck_delay`:
+        five minutes, doubling per empty answer to an hour.
+
+        Not once and never again. The event can come on again while the stream
+        is down, with its Start missed, and the device then reports it: that
+        answer is what proves the code, and the Stop lost after it is closed.
+        A latch that was never asked about again stayed on for ever. A new
+        Start is a new latch and is asked about at once, and a proven code is
+        asked about every time.
+
         The hard part is that `getEventIndexes` cannot be taken at face value.
         Measured on a DHI-NVR5464-16P-EI:
 
@@ -1290,17 +1468,37 @@ class DahuaHostEventStream:
         if self._codes_the_device_reports is None:
             self._codes_the_device_reports = set()
 
+        if self._latches_asked_about is None:
+            self._latches_asked_about = {}
+
         latched: dict = {}
+        starts: dict = {}
         for coordinator in self.coordinators:
-            events = getattr(coordinator, "latched_events", None)
+            events = getattr(coordinator, "latched_event_starts", None)
             if events is None:
                 continue
-            for code, channel in events():
-                latched.setdefault(code, set()).add(channel)
+            for code, started in events().items():
+                latched.setdefault(code, set()).add(coordinator._channel)
+                starts.setdefault(code, set()).add((coordinator._channel, started))
+
+        # Forget what is no longer latched, so this cannot grow without bound.
+        for code in list(self._latches_asked_about):
+            if code not in latched:
+                del self._latches_asked_about[code]
         if not latched:
             return
 
         for code, channels in sorted(latched.items()):
+            this_latch = frozenset(starts[code])
+            empty_answers = 0
+            remembered = self._latches_asked_about.get(code)
+            if remembered is not None and remembered[0] == this_latch:
+                empty_answers = remembered[1]
+                if (
+                    code not in self._codes_the_device_reports
+                    and time.monotonic() < remembered[2]
+                ):
+                    continue
             try:
                 observed = await self._owner.client.async_get_event_indexes_cgi(code)
             except Exception as ex:  # pylint: disable=broad-except
@@ -1328,6 +1526,12 @@ class DahuaHostEventStream:
                     self._address,
                     code,
                 )
+                empty_answers += 1
+                self._latches_asked_about[code] = (
+                    this_latch,
+                    empty_answers,
+                    time.monotonic() + unproven_latch_recheck_delay(empty_answers),
+                )
                 continue
 
             for channel in sorted(channels - observed):
@@ -1342,11 +1546,104 @@ class DahuaHostEventStream:
                     "Code={0};action=Stop;index={1}\r\n".format(code, channel).encode()
                 )
 
+    def _motion_poll_has_been_let_in(self) -> bool:
+        """Whether the motion poll may send again. Reads dictionaries only.
+
+        The same test the event stream waits on, and for the same reason
+        (#729, #1241): once this host has refused credentials to its budget,
+        every further signed request renews the lock the device put on this
+        address. So the host's count must be clear and the device must have
+        accepted the credentials this poll signs with, since the budget was
+        last spent.
+
+        Since it was **spent**, not since this loop noticed. The loop sleeps
+        for up to a minute, and an account that recovered inside that sleep
+        was accepted before the loop woke: measured against a mark taken on
+        waking, the recovery was too old to count and the poll stayed paused
+        on a camera that was answering (rroller's second review of #1251).
+        The mark is the one `async_record_host_auth_refusal` took at the
+        transition, read again each time so that a budget spent a second time
+        during the wait moves it.
+        """
+        if host_auth_budget_exhausted(self._address):
+            return False
+        mark = host_auth_budget_exhausted_mark(self._address)
+        if mark is None:
+            return True
+        owner = self._owner
+        return owner is not None and credentials_accepted_since(
+            getattr(owner, "client", None), mark
+        )
+
+    async def _async_motion_poll_waits_for_credentials(self) -> None:
+        """Send nothing from the motion poll until its account is let in again."""
+        while not self._motion_poll_has_been_let_in():
+            await asyncio.sleep(EVENT_STREAM_AUTH_RECHECK_SECONDS)
+
     async def _async_poll_video_motion(self) -> None:
-        """Synthesize VideoMotion edges from one host-wide state request."""
+        """Synthesize VideoMotion edges from one host-wide state request.
+
+        **What it does when the request fails** (#1182). It used to ask again
+        two seconds later whatever had happened, for as long as the option
+        was on:
+
+        - Any failure doubles the wait before the next attempt, up to
+          `VIDEO_MOTION_POLL_MAX_RETRY_SECONDS`, and the first answer puts it
+          back to two seconds.
+        - While this host's refusal budget is spent, nothing is sent at all
+          until the device has accepted this poll's own credentials again.
+          With a password changed on the device, the polls reach the budget
+          and stop, the stream stops, and this loop was the one thing left
+          offering the refused password, thirty times a minute.
+        - The same once the budget **has been** spent since this loop last
+          looked, even if it is clear again by now. The loop sleeps between
+          attempts, and the count is per address: another entry's account
+          being let in clears it and says nothing about this one's. So a
+          budget spent and cleared inside one sleep is found by counting how
+          often it has been spent, not by asking whether it is (rroller's
+          review of #1251).
+        - Unless this poll's own account has been accepted since that
+          spending, which is the recovery and not a reason to wait. Then it
+          carries on without a pause.
+        - A task that has only just started asks the same question before it
+          sends anything. It has no earlier reading to compare with, and this
+          task is cancelled and started again whenever the stream's
+          subscription is worked out afresh. Starting from "nothing has
+          happened yet" let a restart during a pause send the refused
+          credentials at once, when another account had cleared the address
+          in the meantime (rroller's third review of #1251). What a pause
+          rests on is held per address and per account, not in this task, so
+          a new task finds it by looking.
+
+        It never adds to that budget itself. The budget decides when Home
+        Assistant asks for new credentials, and a recorder briefly refusing
+        a two second poll is not evidence for that. The polls and the stream
+        are the judges; this obeys them.
+        """
         active: set[int] = set()
         failing = False
+        failures = 0
+        # None is "this task has not looked yet", which no count equals, so
+        # the first pass always asks whether its account has been let in.
+        exhaustions_seen: int | None = None
         while True:
+            if (
+                host_auth_budget_exhausted(self._address)
+                or host_auth_budget_exhaustions(self._address) != exhaustions_seen
+            ):
+                if not self._motion_poll_has_been_let_in():
+                    _LOGGER.warning(
+                        "VideoMotion state polling for %s paused: the device is "
+                        "refusing these credentials. It will start again once "
+                        "the device accepts them",
+                        self._address,
+                    )
+                    await self._async_motion_poll_waits_for_credentials()
+                    _LOGGER.info(
+                        "VideoMotion state polling for %s resuming", self._address
+                    )
+                failures = 0
+                exhaustions_seen = host_auth_budget_exhaustions(self._address)
             started = time.monotonic()
             try:
                 observed = await self._owner.client.async_get_event_indexes_cgi(
@@ -1368,6 +1665,7 @@ class DahuaHostEventStream:
                         "VideoMotion state polling for %s recovered", self._address
                     )
                 failing = False
+                failures = 0
             except asyncio.CancelledError:
                 raise
             except Exception as ex:  # pylint: disable=broad-except
@@ -1384,9 +1682,14 @@ class DahuaHostEventStream:
                         ex,
                     )
                 failing = True
-            await asyncio.sleep(
-                max(0.0, VIDEO_MOTION_POLL_SECONDS - (time.monotonic() - started))
+                failures += 1
+            interval = min(
+                VIDEO_MOTION_POLL_MAX_RETRY_SECONDS,
+                # Capped before the shift, so a poll that has failed for a
+                # week is not computing two to the power of its failures.
+                VIDEO_MOTION_POLL_SECONDS * 2 ** min(failures, 16),
             )
+            await asyncio.sleep(max(0.0, interval - (time.monotonic() - started)))
 
     async def async_stop(self) -> None:
         if self._task is not None:
@@ -1399,9 +1702,19 @@ class DahuaHostEventStream:
         self._owner = None
         self._events = frozenset()
         self._using_all_events = False
+        self._refused_since = None
 
     async def _async_run(self) -> None:
         """Hold the stream open, recycling it the way a single channel used to."""
+        if self._refused_since is not None or host_auth_budget_exhausted(self._address):
+            # A task started while its credentials stand refused, or on a host
+            # whose budget is spent: after the owner moved to another entry's
+            # client, after the event list changed, or on the reload after a
+            # reauth. It offers nothing until this owner's own account has
+            # been let in.
+            await self._async_wait_for_accepted_credentials()
+            await self._async_reconcile_latched_events()
+            await self._async_reconcile_alarm_inputs()
         while True:
             start_time = time.monotonic()
             self._received_data = False
@@ -1463,11 +1776,22 @@ class DahuaHostEventStream:
                     )
                     if refusals >= MAX_AUTH_REFUSALS:
                         _LOGGER.warning(
-                            "Event stream for %s stopped: the device refused these credentials %d times. It will start again once the credentials are re-entered",
+                            "Event stream for %s paused: the device refused these credentials %d times. It will start again once the device accepts them, which a successful poll with the same account shows, or once they are re-entered",
                             self._address,
                             refusals,
                         )
-                        return
+                        await self._async_wait_for_accepted_credentials()
+                        _LOGGER.info(
+                            "Event stream for %s resuming: the device is accepting these credentials again",
+                            self._address,
+                        )
+                        # What every other way round the loop does before it
+                        # attaches again. Anything whose Stop was lost while
+                        # the host refused us is still on, and the reads that
+                        # would have closed it were refused too.
+                        await self._async_reconcile_latched_events()
+                        await self._async_reconcile_alarm_inputs()
+                        continue
 
                 if self._should_try_all_events(ex):
                     # Straight back round rather than through the backoff: this is
@@ -1520,15 +1844,45 @@ class DahuaHostEventStream:
                 self._failing = False
                 self._consecutive_failures = 0
 
+            # Timed here, where the socket ended, and not after the reconciles
+            # below: they wait on the network, and that wait is not the device
+            # holding a stream. Six seconds of it once made a 55 second stream
+            # count as one that lasted.
+            elapsed = time.monotonic() - start_time
+
             # Before going back round. A Stop that arrived while the socket was
             # down is gone, and the sensor it belonged to is still on.
             await self._async_reconcile_latched_events()
             await self._async_reconcile_alarm_inputs()
 
+            lived = stream_lifetime(elapsed, self._received_data)
+            # Only a stream that talked moves the count. A silent attach is
+            # judged by the instant-death backoff above, and says nothing about
+            # whether a talking one would have lasted. And only on a host that
+            # has held a stream, so firmware that always hangs up early keeps
+            # the flat retry.
+            if self._received_data:
+                if lived >= EVENT_STREAM_HEALTHY_SECONDS:
+                    self._held_a_stream = True
+                    self._consecutive_short_streams = 0
+                elif self._held_a_stream:
+                    self._consecutive_short_streams += 1
+                    if (
+                        self._consecutive_short_streams
+                        == EVENT_STREAM_SHORT_STREAMS_BEFORE_BACKOFF + 1
+                    ):
+                        _LOGGER.info(
+                            "Event stream for %s has been closed by the device within %ds %d times in a row; waiting longer between reconnects, up to %ds, until a stream lasts",
+                            self._address,
+                            EVENT_STREAM_HEALTHY_SECONDS,
+                            self._consecutive_short_streams,
+                            EVENT_STREAM_MAX_SHORT_RETRY_SECONDS,
+                        )
             retry_in = event_stream_retry_delay(
-                stream_lifetime(time.monotonic() - start_time, self._received_data),
+                lived,
                 self._consecutive_failures,
                 self._received_data,
+                self._consecutive_short_streams,
             )
             if retry_in:
                 _LOGGER.debug(
@@ -1539,6 +1893,79 @@ class DahuaHostEventStream:
                 await asyncio.sleep(retry_in)
             else:
                 _LOGGER.debug("Reconnecting to event stream for %s", self._address)
+
+    async def _async_wait_for_accepted_credentials(self) -> None:
+        """Send nothing until something on this host has been let in again.
+
+        This used to be a `return`: the stream ended, and only a reload started
+        another. That was written for a wrong password, where the poll raises
+        ConfigEntryAuthFailed, the user re-enters the credentials, and the
+        reload brings the stream back. #1235 is the other case. A DH-C4K-P whose
+        user table was full answered 401 with no login challenge at all, the
+        stream counted three of them on its own and ended, and no reauth was
+        ever raised because the credentials were right. The camera recovered,
+        the polls succeeded, and the stream stayed gone: two days from the
+        refusal to the user reloading the integration, more than a day of it
+        with the camera answering every poll.
+
+        So it waits instead, for two things. The host's refusal count must be
+        clear, and the device must have answered 2xx to a request carrying
+        **the credentials this stream attaches with**, since the stream began
+        to wait.
+
+        The second is rroller's review of #1241, in two rounds. The count is
+        per address, and any entry's successful poll clears it. Two entries on
+        one address can hold different accounts, or the same account with an
+        old password in one of them, and the other's poll says nothing about
+        this one. Waiting on the count alone, the stream attached again with
+        the refused account every time the other entry polled, which is the
+        lockout #729 exists to stop being renewed.
+
+        Nor is the owner's own poll finishing the evidence. A poll with
+        nothing due, or one answered from the read cache, sends the device
+        nothing, and the cache is keyed by user and not by password. So the
+        evidence is taken where it happens: the digest exchange records each
+        2xx to a request it signed, by device, username and password
+        (`_CREDENTIALS_ACCEPTED` in client.py). If the owner changes while the
+        stream waits, the new owner is held to the same test.
+
+        The third round found the device that left out. One that answers only
+        over RPC2 never completes a digest exchange, so its stream, started
+        while the address's budget was spent, waited for ever while its owner
+        read the device every poll. An RPC2 login is recorded as well now, and
+        so is each answer on the session it opened, against the password the
+        session was opened with and only until those credentials are refused.
+
+        An owner that sends the device nothing therefore waits until it does,
+        or until its entry is reloaded, which is where a stopped stream was
+        left before this.
+
+        #729 is kept whole: with a wrong password no request of that entry's
+        is ever answered 2xx, and nothing is sent from here. The wait reads
+        dictionaries; it never asks the device.
+
+        `_consecutive_failures` is left as it was, so a stream that is refused
+        again on its first attach goes straight back to the longest backoff
+        rather than retrying every ten seconds into a device that is full.
+        """
+        self._waiting_for_credentials = True
+        if self._refused_since is None:
+            self._refused_since = credentials_acceptance_mark()
+        try:
+            while not self._owner_has_been_let_in():
+                await asyncio.sleep(EVENT_STREAM_AUTH_RECHECK_SECONDS)
+            self._refused_since = None
+        finally:
+            self._waiting_for_credentials = False
+
+    def _owner_has_been_let_in(self) -> bool:
+        """Whether the wait above is over. Reads dictionaries only."""
+        if host_auth_budget_exhausted(self._address):
+            return False
+        owner = self._owner
+        return owner is not None and credentials_accepted_since(
+            getattr(owner, "client", None), self._refused_since
+        )
 
     def on_receive(self, data_bytes: bytes, _channel: int) -> None:
         """Parse once, then hand each event only to the channels that want it."""
@@ -1639,7 +2066,18 @@ class DahuaHostEventStream:
                     )
                 continue
 
-            if event.get("Code") == "AlarmLocal" and len(self._by_channel) == 1:
+            # An access controller spells the same event `_AlarmLocal_`
+            # (#1121, a DHI-ASI7214S-W: index 3 is its exit button and index 4
+            # the door contact). Its index is an input as well, so with one
+            # channel configured it met the per-channel filter below, matched
+            # nothing, and never reached the event bus. Only this branch
+            # takes the second spelling: the recorder branch above routes to
+            # sensors built from a recorder's `Alarm[]` table, which is
+            # measured for `AlarmLocal` alone.
+            if (
+                event.get("Code") in ALARM_INPUT_EVENT_CODES
+                and len(self._by_channel) == 1
+            ):
                 for coordinator in next(iter(self._by_channel.values())):
                     try:
                         coordinator.handle_event(dict(event))
@@ -1710,6 +2148,51 @@ def _host_stream(hass: HomeAssistant, address: str) -> DahuaHostEventStream:
     if stream is None:
         stream = _HOST_STREAMS[address] = DahuaHostEventStream(hass, address)
     return stream
+
+
+@callback
+def async_alarm_input_carrier(address: str):
+    """The coordinator carrying this host's alarm terminals, or None (#1090).
+
+    The same answer `_union` and the `AlarmLocal` dispatch above act on, under
+    a name the rest of the package can use. The retry that asks a silent box
+    about its terminals again has to know whether another channel already found
+    them, because adopting them on a lower channel afterwards moves the carrier
+    away from the coordinator the entities were created on and the events stop
+    reaching them.
+
+    One function for the two readers that work on the host: the `AlarmLocal`
+    dispatch and that retry. binary_sensor.py applies the same rule over one
+    entry's coordinators, which is the same set unless two entries share an
+    address.
+
+    None before any channel has registered, which is the add flow and the first
+    moments of setup, and None for every camera and every recorder with no
+    terminals.
+    """
+    stream = _HOST_STREAMS.get(normalize_address(address))
+    if stream is None:
+        return None
+    return stream._alarm_input_coordinator()
+
+
+@callback
+def async_refresh_host_subscription(address: str) -> None:
+    """Re-attach this host's event stream if what it should carry has changed.
+
+    `_union` is recomputed on registration and nowhere else, so a capability
+    found on a later poll that widens the subscription does not reach the
+    stream by itself. The alarm terminals are that case: `AlarmLocal` is added
+    for a carrier, and a box where no channel selected the code was not
+    subscribed to the one thing those sensors are built from.
+
+    Nothing at all when this host has no stream. A channel with no events
+    selected never registers one, and creating one here would leave a stream
+    with no coordinator to attach for.
+    """
+    stream = _HOST_STREAMS.get(normalize_address(address))
+    if stream is not None:
+        stream._restart_if_needed()
 
 
 async def _release_host_stream(coordinator) -> None:
