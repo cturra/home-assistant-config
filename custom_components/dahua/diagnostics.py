@@ -367,8 +367,20 @@ def _subscribed_as(stream) -> list:
         return ["All"]
     wire = getattr(stream, "_wire_codes", None)
     if callable(wire):
-        return wire()
-    return sorted(getattr(stream, "_events", ()) or ())
+        codes = wire()
+    else:
+        codes = sorted(getattr(stream, "_events", ()) or ())
+    # stream_events sends codes=[All] for any list holding All, so a user who
+    # selected it alongside other codes was asked for [All] and nothing else
+    # (the review of #1300).
+    return ["All"] if "All" in codes else codes
+
+
+def _minutes_since(moment) -> int | str:
+    """Whole minutes since a monotonic reading, or "never" if there is none."""
+    if moment is None:
+        return "never"
+    return int((time.monotonic() - moment) // 60)
 
 
 def _stream_block(coordinator) -> dict[str, Any]:
@@ -439,6 +451,12 @@ def _stream_block(coordinator) -> dict[str, Any]:
         # Streams in a row that talked and then ended inside a minute (#1235).
         # Above 3 the reconnects are being spaced out.
         "short_streams_in_a_row": getattr(stream, "_consecutive_short_streams", 0),
+        # The same since the stream was set up, because the run above returns to
+        # 0 once the device recovers (#1182).
+        "short_streams_total": getattr(stream, "_short_streams_total", 0),
+        "minutes_since_last_short_stream": _minutes_since(
+            getattr(stream, "_last_short_stream_at", None)
+        ),
         # Short streams are only counted once one has lasted a minute, so a 0
         # above with this false is a device that has never held one.
         "has_held_a_stream": bool(getattr(stream, "_held_a_stream", False)),

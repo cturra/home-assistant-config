@@ -30,6 +30,7 @@ from .client import (
     clear_host_cache,
     credentials_acceptance_mark,
     credentials_accepted_since,
+    rpc2_refusal_is_a_failed_login,
     rpc2_refusal_is_a_stale_login,
 )
 from .const import CONF_ADDRESS, CONF_PORT, CONF_USE_HTTPS, DOMAIN
@@ -80,6 +81,11 @@ EVENT_STREAM_SHORT_STREAMS_BEFORE_BACKOFF = 3
 # still closed by the reconcile that runs before each reattach.
 EVENT_STREAM_MAX_SHORT_RETRY_SECONDS = 120
 
+# How long before a camera that starts hanging up again is worth another line at
+# warning level (#1182). One that flaps all day would otherwise write one every
+# few minutes; the ones in between are still written, at info.
+EVENT_STREAM_SHORT_WARNING_REPEAT_SECONDS = 86400
+
 # A stream that dies on contact will keep dying on contact: the device is
 # refusing us, not hiccuping. Asking again every sixty seconds forever is how a
 # device that ran out of connections stays out of connections, because each
@@ -104,6 +110,14 @@ VIDEO_MOTION_POLL_SECONDS = 2
 # against a device that is refusing or not answering is thirty requests a
 # minute to no purpose (#1182).
 VIDEO_MOTION_POLL_MAX_RETRY_SECONDS = 60
+
+# How many times in a row the shared login may fail to repeat what CGI has just
+# said before the motion poll stops trying it. More than one, because motion can
+# end between the two questions.
+MOTION_OVER_RPC2_TRIES = 3
+
+# How long that comparison may take. Short, because the next poll waits for it.
+MOTION_OVER_RPC2_TRY_SECONDS = 5
 
 # How long a latched event the device answered nothing about is left alone
 # before it is asked about again, for a code the device has never reported
@@ -489,6 +503,36 @@ async def _async_probe_tcp(address: str, port: int, timeout: float = 5.0) -> boo
                 pass
 
 
+async def _async_probe_http(
+    address: str, port: int, use_https: bool, timeout: float = 5.0
+) -> bool:
+    """Does a web server answer here? No credentials, so it costs no login.
+
+    What tells a wedged Dahua from a working one that refused one account or one
+    channel. A wedged one accepts the connection and never sends a byte. Any
+    status counts, so this reads the first bytes off the socket and no further:
+    one firmware's replies are ones no HTTP client will parse (#1176).
+    """
+    writer = None
+    try:
+        async with asyncio.timeout(timeout):
+            reader, writer = await asyncio.open_connection(
+                address, port, ssl=SSL_CONTEXT if use_https else None
+            )
+            host = f"[{address}]" if ":" in address else address
+            writer.write(
+                f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode()
+            )
+            await writer.drain()
+            return await reader.readexactly(5) == b"HTTP/"
+    except Exception:  # pylint: disable=broad-except
+        return False
+    finally:
+        if writer is not None:
+            # Not waited for: a wedged device need not finish closing either.
+            writer.close()
+
+
 async def _async_evaluate_host(hass: HomeAssistant, address: str) -> None:
     """Decide which card, if any, this host has earned.
 
@@ -548,11 +592,16 @@ async def _async_evaluate_host(hass: HomeAssistant, address: str) -> None:
             hass,
             DOMAIN,
             unreachable_id,
-            is_fixable=False,
+            # Fixable for its "check now" button, not because anything here can
+            # repair a device: the card clears itself on the first poll the
+            # device answers, and the backoff can put that poll a quarter of an
+            # hour after the device came back. See CheckAgainRepairFlow.
+            is_fixable=True,
             severity=ir.IssueSeverity.WARNING,
             translation_key="device_unreachable",
             translation_placeholders=placeholders,
             learn_more_url="https://github.com/rroller/dahua#debugging",
+            data={"address": address},
         )
 
 
@@ -850,6 +899,96 @@ DERIVES_INTO = {
 }
 
 
+class MotionStateReader:
+    """Asks a device which channels see motion, over one login where it can.
+
+    The motion poll asks every two seconds, and over CGI each request is
+    authenticated afresh: about 43,200 a day. One camera stopped releasing
+    sessions a day or two after the poll was turned on, three times (#1182).
+    The RPC2 login every other caller on the host already shares can carry the
+    same question.
+
+    **It has to prove itself first.** Over RPC2 a device refuses this with one
+    code both when nothing is moving and when it has no such event, so a device
+    that cannot answer looks exactly like a quiet one, and trusting it would
+    leave the motion sensors off for ever. So CGI is asked until it reports
+    motion, RPC2 is then asked the same thing, and only the same answer moves
+    the poll over.
+
+    Anything else RPC2 does afterwards puts the poll back on CGI, in the same
+    pass, until it has proved itself again.
+    """
+
+    def __init__(self, address: str) -> None:
+        self._address = address
+        self._client = None
+        self._over_rpc2 = False
+        self._misses = 0
+
+    async def async_read(self, client) -> set[int]:
+        """The channels with motion right now. Raises as CGI does."""
+        if client is not self._client:
+            # Another entry's client is another account, with rights of its own.
+            self._client = client
+            self._over_rpc2 = False
+            self._misses = 0
+        if self._over_rpc2:
+            try:
+                return await client.async_get_event_indexes_rpc2("VideoMotion") or set()
+            except Exception as ex:  # pylint: disable=broad-except
+                self._over_rpc2 = False
+                self._note_failure(ex)
+        return await client.async_get_event_indexes_cgi("VideoMotion")
+
+    async def async_try_rpc2(self, client, observed: set[int]) -> None:
+        """Ask RPC2 to repeat what CGI has just answered. Never raises.
+
+        Called once the motion has been reported, so a slow login cannot hold
+        a sensor up.
+        """
+        if self._over_rpc2 or not observed or self._misses >= MOTION_OVER_RPC2_TRIES:
+            return
+        try:
+            async with asyncio.timeout(MOTION_OVER_RPC2_TRY_SECONDS):
+                repeated = await client.async_get_event_indexes_rpc2("VideoMotion")
+        except Exception as ex:  # pylint: disable=broad-except
+            self._misses += 1
+            self._note_failure(ex)
+            return
+        if repeated != observed:
+            self._misses += 1
+            _LOGGER.debug(
+                "%s sees motion on %s over CGI and %s over RPC2, so the motion "
+                "poll stays on CGI",
+                self._address,
+                sorted(observed),
+                sorted(repeated or ()),
+            )
+            return
+        self._over_rpc2 = True
+        self._misses = 0
+        _LOGGER.debug(
+            "%s answers the motion poll over RPC2, so it is asked there from now "
+            "on, over one login",
+            self._address,
+        )
+
+    def _note_failure(self, ex: Exception) -> None:
+        if (
+            rpc2_refusal_is_a_failed_login(ex)
+            or getattr(ex, "status", None) == 401  # the same, over DHIP
+        ):
+            # Not asked again by this poll. Every refused login counts towards
+            # the device locking this address out.
+            self._misses = MOTION_OVER_RPC2_TRIES
+        _LOGGER.debug(
+            "The motion poll for %s could not ask over RPC2 and is using CGI: %s",
+            self._address,
+            # A timeout has no text of its own.
+            str(ex) or type(ex).__name__,
+        )
+
+
 class DahuaHostEventStream:
     """One event stream for a host, shared by every channel configured on it.
 
@@ -896,6 +1035,10 @@ class DahuaHostEventStream:
     # selection is the right answer there rather than a raise inside a dump.
     _events: frozenset = frozenset()
 
+    # The explicit list the running stream was last given, in its order, which
+    # `_events` cannot say because it is a set.
+    _listed_codes: list | None = None
+
     _using_all_events = False
     # Bare instances in focused tests predate this optional sidecar. Keeping a
     # class default makes their old construction contract remain valid.
@@ -937,6 +1080,15 @@ class DahuaHostEventStream:
     # a device that never holds one is firmware that hangs up early, not a
     # device that has started shedding connections.
     _held_a_stream = False
+
+    # The same streams counted since this object was made, and when the last one
+    # ended. The run above goes back to 0 when the camera recovers, so a file
+    # downloaded afterwards showed nothing had happened (#1182).
+    _short_streams_total = 0
+    _last_short_stream_at: float | None = None
+
+    # When the warning about them was last given, or None if it has not been.
+    _short_streams_warned_at: float | None = None
 
     # Which event codes this device's getEventIndexes endpoint has been seen to
     # report as active. Learned, because an empty answer is ambiguous -- see
@@ -1074,11 +1226,25 @@ class DahuaHostEventStream:
             and not self._task.done()
             and wanted == self._events
             and use_all_events == self._using_all_events
+            # The order alone is worth a new attach: a channel joining below the
+            # others changes it without changing the codes, and the old order
+            # can be one the device sends nothing for (#1299, the review of
+            # #1300). [All] has no order to change, whether the stream chose it
+            # or the user selected it: stream_events sends codes=[All] for any
+            # list holding it (the second review of #1300).
+            and (
+                use_all_events
+                or "All" in wanted
+                or self._wire_codes() == self._listed_codes
+            )
         ):
             self._sync_video_motion_poller()
             return
         self._events = wanted
         self._using_all_events = use_all_events
+        # Noted here as well as at the attach, because the task may wait a long
+        # time for accepted credentials before it attaches at all.
+        self._listed_codes = self._wire_codes()
         if self._task is not None:
             self._task.cancel()
             self._task = None
@@ -1162,11 +1328,28 @@ class DahuaHostEventStream:
         that selected one derived code look like a host whose sharing grew
         the request.
         """
-        codes = set(self._events)
-        for raw, derived in DERIVES_INTO.items():
-            if codes.intersection(derived):
-                codes.add(raw)
-        return sorted(codes)
+        # In the order the lists hold them, lowest channel first, as every
+        # version up to 0.9.87 sent them. 0.9.88 began sorting them by name, and
+        # some firmware cares. Measured by @TomTer65 on an IPC-HDBW2831E-S-S2
+        # (2.800.0000000.15.R, 2020-03-13), the default nine codes for two
+        # minutes each, walking past: VideoMotion first brought its Start and
+        # Stop twice, AlarmLocal first brought heartbeats and no event (#1299).
+        ordered = [
+            code
+            for channel in sorted(self._by_channel)
+            for coordinator in self._by_channel[channel]
+            for code in coordinator.events or []
+            if code in self._events
+        ]
+        # A stream with no channel registered still has its selection.
+        ordered += sorted(self._events.difference(ordered))
+        ordered += [
+            raw
+            for raw, derived in DERIVES_INTO.items()
+            if self._events.intersection(derived)
+        ]
+        # A dict keeps the first place each one had.
+        return list(dict.fromkeys(ordered))
 
     def _alarm_input_coordinator(self):
         """The coordinator carrying this host's alarm terminals, or None (#1090).
@@ -1621,6 +1804,7 @@ class DahuaHostEventStream:
         are the judges; this obeys them.
         """
         active: set[int] = set()
+        reader = MotionStateReader(self._address)
         failing = False
         failures = 0
         # None is "this task has not looked yet", which no count equals, so
@@ -1646,9 +1830,8 @@ class DahuaHostEventStream:
                 exhaustions_seen = host_auth_budget_exhaustions(self._address)
             started = time.monotonic()
             try:
-                observed = await self._owner.client.async_get_event_indexes_cgi(
-                    "VideoMotion"
-                )
+                client = self._owner.client
+                observed = await reader.async_read(client)
                 for index in sorted(observed - active):
                     self._dispatch_events(
                         f"Code=VideoMotion;action=Start;index={index}\r\n".encode(),
@@ -1666,6 +1849,7 @@ class DahuaHostEventStream:
                     )
                 failing = False
                 failures = 0
+                await reader.async_try_rpc2(client, observed)
             except asyncio.CancelledError:
                 raise
             except Exception as ex:  # pylint: disable=broad-except
@@ -1718,11 +1902,12 @@ class DahuaHostEventStream:
         while True:
             start_time = time.monotonic()
             self._received_data = False
+            self._listed_codes = self._wire_codes()
             try:
                 await asyncio.wait_for(
                     self._owner.client.stream_events(
                         self.on_receive,
-                        ["All"] if self._using_all_events else self._wire_codes(),
+                        ["All"] if self._using_all_events else self._listed_codes,
                         0,
                     ),
                     timeout=jittered(EVENT_STREAM_MAX_LIFETIME_SECONDS),
@@ -1867,17 +2052,13 @@ class DahuaHostEventStream:
                     self._consecutive_short_streams = 0
                 elif self._held_a_stream:
                     self._consecutive_short_streams += 1
+                    self._short_streams_total += 1
+                    self._last_short_stream_at = time.monotonic()
                     if (
                         self._consecutive_short_streams
                         == EVENT_STREAM_SHORT_STREAMS_BEFORE_BACKOFF + 1
                     ):
-                        _LOGGER.info(
-                            "Event stream for %s has been closed by the device within %ds %d times in a row; waiting longer between reconnects, up to %ds, until a stream lasts",
-                            self._address,
-                            EVENT_STREAM_HEALTHY_SECONDS,
-                            self._consecutive_short_streams,
-                            EVENT_STREAM_MAX_SHORT_RETRY_SECONDS,
-                        )
+                        self._say_the_device_keeps_hanging_up()
             retry_in = event_stream_retry_delay(
                 lived,
                 self._consecutive_failures,
@@ -1893,6 +2074,40 @@ class DahuaHostEventStream:
                 await asyncio.sleep(retry_in)
             else:
                 _LOGGER.debug("Reconnecting to event stream for %s", self._address)
+
+    def _say_the_device_keeps_hanging_up(self) -> None:
+        """Say once per run of short streams that the device keeps closing them.
+
+        At warning level, because this is the first thing two owners could have
+        seen. On #1235 and #1182 a camera began doing this as its sessions
+        filled up, and at Home Assistant's default level the log said nothing.
+
+        The motion poll is named only while it is running. On #1182 the lockout
+        followed it three times on one camera; what sets it off isn't known, so
+        the advice is to try without it and not that it is the cause.
+        """
+        now = time.monotonic()
+        warned = self._short_streams_warned_at
+        level = logging.INFO
+        if warned is None or now - warned >= EVENT_STREAM_SHORT_WARNING_REPEAT_SECONDS:
+            level = logging.WARNING
+            self._short_streams_warned_at = now
+        advice = ""
+        if self._should_poll_video_motion():
+            advice = (
+                ". 'Poll ordinary motion state' is on for this device, and one "
+                "camera stopped accepting logins a day or two after it was turned "
+                "on; if this keeps happening, try turning it off"
+            )
+        _LOGGER.log(
+            level,
+            "Event stream for %s has been closed by the device within %ds %d times in a row; waiting longer between reconnects, up to %ds, until a stream lasts. A device can do this when it is running out of login sessions%s",
+            self._address,
+            EVENT_STREAM_HEALTHY_SECONDS,
+            self._consecutive_short_streams,
+            EVENT_STREAM_MAX_SHORT_RETRY_SECONDS,
+            advice,
+        )
 
     async def _async_wait_for_accepted_credentials(self) -> None:
         """Send nothing until something on this host has been let in again.

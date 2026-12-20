@@ -49,6 +49,7 @@ from .profile import (
     resolve_profile_management_table,
     resolve_profile_schedule_table,
     resolve_video_in_mode_table_owner,
+    video_in_mode_row_depth,
 )
 from .rpc2 import RPC2_LOGIN_METHOD, DahuaRpc2Client, Rpc2MethodRefused
 
@@ -93,6 +94,13 @@ RPC2_WRITE_PINNED_TO_CGI = ("VideoAnalyseRule", "RemoteVideoAnalyseRule")
 # IPC-Color4K-X, DHI-NVR5464 and VTO2000A; CGI refusals vary between 400 and
 # 500. Decide absence from the RPC2 table read, not the CGI HTTP status.
 RPC2_TABLE_ABSENT_CODES = frozenset({268632064, 268959743})
+
+# What eventManager.getEventIndexes is refused with over RPC2 while nothing is
+# active. Measured on a DHI-NVR5464-16P-EI: 98 of 120 answers, each `[0]` in
+# between lining up with the motion its event stream reported. It is the code
+# above too, and a VTH5221D gives it for every event it does not have, so on its
+# own it does not say "quiet".
+RPC2_NO_EVENTS_CODE = 268959743
 
 # The event stream asks the device to heartbeat at this interval, so a socket
 # that has delivered nothing for a comfortable multiple of it has stalled.
@@ -1730,6 +1738,18 @@ def _assign_rpc2_field(table, address: str, value) -> None:
     for step in steps[:-1]:
         node = node[step]
     node[steps[-1]] = value
+
+
+def _row_came_back_deeper(before, after, channel: int) -> bool:
+    """Whether a VideoInMode write left one channel's row deeper than it was.
+
+    That is what a write scoped to a channel does to a host-wide table (#1275).
+    Depth is compared rather than required to be zero, so a camera that really
+    reports its rows wrapped is not made to fail every write.
+    """
+    was = video_in_mode_row_depth(before, channel)
+    now = video_in_mode_row_depth(after, channel)
+    return was is not None and (now is None or now > was)
 
 
 def flatten_rpc2_config(
@@ -5390,8 +5410,16 @@ class DahuaClient:
         # aiohttp ignores it on every Python Home Assistant now runs on and
         # warns once per connector for the trouble, which is why the shared
         # connector dropped it too.
+        #
+        # SSL_CONTEXT and not ssl=False. Neither verifies the certificate, but
+        # ssl=False keeps Python's own cipher list, which has no RSA key
+        # exchange. An XVR5116HS-I3 accepts nothing else, so every CGI request
+        # reached it over HTTPS and no RPC2 one did (#1301). Imported here
+        # because host.py imports this module.
+        from .host import SSL_CONTEXT
+
         return aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(ssl=False),
+            connector=aiohttp.TCPConnector(ssl=SSL_CONTEXT),
             cookie_jar=aiohttp.CookieJar(unsafe=True),
         )
 
@@ -5805,7 +5833,10 @@ class DahuaClient:
                 wanted = profile_schedule_table_with_times(
                     table, channel, requested_day, requested_night
                 )
-                await client.set_config("VideoInMode", wanted, channel=channel)
+                # No `channel`: this is the host-wide table that was just read.
+                # Naming a channel makes the whole list that channel's value,
+                # nesting it one level deeper on every write (#1275).
+                await client.set_config("VideoInMode", wanted)
                 readback = await client.get_config({"name": "VideoInMode"})
                 back = readback.get("table")
                 if back is None:
@@ -5822,6 +5853,12 @@ class DahuaClient:
                 ):
                     raise RuntimeError(
                         "The camera did not apply the requested Profile Schedule"
+                    )
+                # The resolver looks through wrappers, so the values alone
+                # cannot tell a write that nested the row from a good one.
+                if _row_came_back_deeper(table, back, channel):
+                    raise RuntimeError(
+                        "The camera returned VideoInMode nested after the write"
                     )
                 return actual
 
@@ -5847,7 +5884,8 @@ class DahuaClient:
                     raise ConnectionError("VideoInMode did not return a table")
 
                 wanted = profile_management_table_with_option(table, channel, option)
-                await client.set_config("VideoInMode", wanted, channel=channel)
+                # Host-wide table, so no `channel` (#1275).
+                await client.set_config("VideoInMode", wanted)
 
                 readback = await client.get_config({"name": "VideoInMode"})
                 back = readback.get("table")
@@ -5861,6 +5899,11 @@ class DahuaClient:
                 if got != option:
                     raise ConnectionError(
                         f"VideoInMode accepted {option!r} but read back {got!r}"
+                    )
+                # As for the Schedule write: right values, wrong shape (#1275).
+                if _row_came_back_deeper(table, back, channel):
+                    raise ConnectionError(
+                        "The camera returned VideoInMode nested after the write"
                     )
                 return got
 
@@ -8081,7 +8124,12 @@ class DahuaClient:
             self._username, self._password, self._session, self._digest_state
         )
         auth.on_accepted = lambda: note_credentials_accepted(self)
-        auth.on_refused = lambda: note_credentials_refused(self)
+
+        def refused():
+            note_credentials_refused(self)
+            request_tally.note_refused(getattr(self, "_device", None))
+
+        auth.on_refused = refused
         return auth
 
     async def async_get_event_indexes_cgi(self, code: str) -> set[int]:
@@ -8102,6 +8150,39 @@ class DahuaClient:
             if match:
                 rows.append((int(match.group(1)), int(match.group(2))))
         return event_indexes_from_rows(code, rows)
+
+    async def async_get_event_indexes_rpc2(self, code: str) -> set[int] | None:
+        """The same question over this host's one shared RPC2 login.
+
+        A CGI request is authenticated each time it is made, so asking every two
+        seconds is about 43,200 authentications a day (#1182). This is one login
+        held open.
+
+        None when the device declines with the code that means either "nothing is
+        active" or "no such event". Which of the two cannot be told from here:
+        the caller has to have seen this device answer.
+        """
+
+        async def ask(client):
+            try:
+                return await client.request(
+                    "eventManager.getEventIndexes", {"code": code}
+                )
+            except Rpc2MethodRefused as refused:
+                if refused.code != RPC2_NO_EVENTS_CODE:
+                    raise
+                # Returned rather than raised, so a quiet device still counts
+                # as one that is accepting this login.
+                return None
+
+        async with self._request_slot(), asyncio.timeout(TIMEOUT_SECONDS):
+            response = await self._rpc2_shared_call(ask)
+        if response is None:
+            return None
+        indexes = (response.get("params") or {}).get("indexes") or []
+        return event_indexes_from_rows(
+            code, [(position, int(index)) for position, index in enumerate(indexes)]
+        )
 
     @asynccontextmanager
     async def _request_slot(self):

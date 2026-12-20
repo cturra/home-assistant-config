@@ -59,7 +59,7 @@
             },
             "reconfigure": {
                 "title": "Dahua device connection",
-                "description": "Update how Home Assistant reaches this device. Credentials are unchanged; use re-authentication for those.",
+                "description": "Update how Home Assistant reaches this device. The username and password stay as they are. If the device starts refusing them, Home Assistant asks for new ones by itself.",
                 "data": {
                     "address": "Address",
                     "port": "Port",
@@ -100,7 +100,7 @@
         },
         "abort": {
             "single_instance_allowed": "Only a single instance is allowed.",
-            "already_configured": "That camera and channel are already added. To change its address or port use Configure on the existing entry, and to change its password use re-authentication, rather than adding it again.",
+            "already_configured": "That camera and channel are already added, so there is no need to add it again. To change its address or port, use Reconfigure on the existing entry. If its password has changed, Home Assistant asks for the new one by itself once the device has refused the old one a few times.",
             "reauth_successful": "Re-authentication was successful.",
             "reconfigure_successful": "Connection settings updated",
             "channel_not_added": "That channel could not be added. A repair notice in Settings says which one and why."
@@ -120,6 +120,7 @@
                     "manual_siren": "Manually enable Siren entity",
                     "manual_security_light": "Manually enable Security Light entity",
                     "disable_backchannel": "Don't open the two-way audio channel when streaming (fixes a doorbell stuck in a call, or talkback in the Dahua/Amcrest app; disables talking from Home Assistant)",
+                    "backchannel_stream": "Stream for two-way audio (talking from Home Assistant)",
                     "accept_h265": "Keep H.265 and stop warning that live view may not play (turn off to have the check come back)",
                     "authorized_plates": "Authorized license plates (comma-separated, e.g. ABC1234, XYZ5678)",
                     "authorized_hold_time": "Authorized vehicle hold time (seconds to remain ON)",
@@ -128,6 +129,8 @@
                 },
                 "data_description": {
                     "accept_h265": "The check reports that a channel sends H.265 with no audio track, which many browsers will not play. It cannot see your browser. Enable this if live view works for you, and the warning is dismissed for this device.",
+                    "backchannel_stream": "Some Dahua cameras accept only one RTSP backchannel at a time. Choose a single stream (such as Sub stream only) so watching another stream live on a dashboard does not block talking.",
+                    "poll_video_motion": "On one camera, logins stopped working a day or two after this was turned on. If your device starts refusing logins or keeps dropping its event connection, turn this off.",
                     "manual_siren": "Enable this if your camera has a working siren, but the integration did not create the Siren entity.",
                     "manual_security_light": "Enable this if your camera has a working security light, but the integration did not create the Security Light entity."
                 },
@@ -671,11 +674,23 @@
     "cancel_call_refused": {
             "message": "The doorbell would not cancel the call: {reason}"
         },
+        "infrared_held_by_lighting_scheme": {
+            "message": "{device} is set to Smart Dual Light ({scheme}), where the camera decides the infrared light itself. It would store {wanted} and the light would not change, so nothing was sent. Set the camera's illumination mode to Infrared first, with the Illumination mode control or in the camera's own settings."
+        },
+        "infrared_taken_by_lighting_scheme": {
+            "message": "{device} is now set to Smart Dual Light ({scheme}), where the camera decides the infrared light itself, so {wanted} had no effect. Set the camera's illumination mode to Infrared, with the Illumination mode control or in the camera's own settings, and try again."
+        },
+        "infrared_profile_held_by_lighting_scheme": {
+            "message": "{device} uses Smart Dual Light ({scheme}) on at least one Day or Night profile, so the infrared change to {wanted} did not take effect on that profile. The other profile may have changed. Set the camera's illumination mode to Infrared and try again."
+        },
         "infrared_write_already_refused": {
             "message": "{device} has already refused to change its infrared light, so Home Assistant did not ask again. Its mode and level are still read and shown. Reload the integration entry to try again after changing anything on the device."
         },
         "infrared_write_ignored": {
             "message": "{device} accepted the infrared change and did not make it: asked for {wanted}, still reports {reported}. A recorder can answer OK for a camera it will not pass the setting on to."
+        },
+        "infrared_write_unconfirmed": {
+            "message": "{device} accepted the infrared change to {wanted}, but its next reply left out one of its Day and Night settings, so the change could not be confirmed. Check whether the light changed, and try again if it did not."
         },
         "infrared_write_refused": {
             "message": "{device} would not change its infrared light: {reason}"
@@ -720,7 +735,7 @@
     "issues": {
         "motion_not_pushed": {
             "title": "Dahua device at {address} detects motion but does not report it",
-            "description": "The Dahua device at {address} says motion is being detected on channel {channels} right now, but it has never sent Home Assistant a single VideoMotion event. Its motion binary sensors cannot turn on while that is true.\n\n**There is a setting for this.** Some recorders and some XVRs keep sending smart detection events normally while never pushing ordinary motion. For those, the integration can read the motion state from the device instead of waiting to be told.\n\nOpen **Settings > Devices & Services > Dahua**, choose **Configure** on this device, and tick **Poll ordinary motion state when the recorder does not push VideoMotion events**.\n\nIt is off by default because it costs one extra request per device every two seconds, which buys nothing on a device that does push these events. This message is not shown unless the device is detecting motion it is not reporting, and it clears itself once motion arrives or you enable the setting."
+            "description": "The Dahua device at {address} says motion is being detected on channel {channels} right now, but it has never sent Home Assistant a single VideoMotion event. Its motion binary sensors cannot turn on while that is true.\n\n**There is a setting for this.** Some recorders and some XVRs keep sending smart detection events normally while never pushing ordinary motion. For those, the integration can read the motion state from the device instead of waiting to be told.\n\nOpen **Settings > Devices & Services > Dahua**, choose **Configure** on this device, and tick **Poll ordinary motion state when the recorder does not push VideoMotion events**.\n\nIt is off by default because it costs one extra request per device every two seconds, which buys nothing on a device that does push these events. This message is not shown unless the device is detecting motion it is not reporting, and it clears itself once motion arrives or you enable the setting.\n\nOn one camera, logins stopped working a day or two after this setting was turned on. If that happens on yours, turn it off again."
         },
         "channel_not_added": {
             "title": "Channel {channel} on {address} was not added",
@@ -781,7 +796,20 @@
         },
         "device_unreachable": {
             "title": "Dahua device at {address} is not responding",
-            "description": "Home Assistant has not been able to reach the Dahua device at {address} for about {minutes} minutes. {entries} configuration entries use this device.\n\nCheck that it is powered on and reachable on your network. The debugging section of the documentation explains how to capture logs.\n\nThis message disappears on its own as soon as the device answers again."
+            "fix_flow": {
+                "step": {
+                    "confirm": {
+                        "title": "Check {address} again",
+                        "description": "Home Assistant has not been able to reach the Dahua device at {address} for about {minutes} minutes. {entries} configuration entries use this device.\n\nCheck that it is powered on and reachable on your network. The debugging section of the documentation explains how to capture logs.\n\nThis message disappears on its own once the device answers again. While it is down, though, the device is asked less and less often, up to 15 minutes apart. Select Submit to ask it now."
+                    }
+                },
+                "error": {
+                    "still_unreachable": "The device is still not answering. Nothing has been changed."
+                },
+                "abort": {
+                    "not_configured": "No Dahua configuration entries use {address} any more."
+                }
+            }
         },
         "http_dead_https_available": {
             "title": "Dahua device at {address} answers on HTTPS but not on port {port}",
@@ -866,9 +894,11 @@
                         "nvr_active_deterrence": "Enable NVR active deterrence controls",
                         "manual_siren": "Manually enable Siren entity",
                         "manual_security_light": "Manually enable Security Light entity",
-                        "disable_backchannel": "Don't open the two-way audio channel when streaming (fixes a doorbell stuck in a call, or talkback in the Dahua/Amcrest app; disables talking from Home Assistant)"
+                        "disable_backchannel": "Don't open the two-way audio channel when streaming (fixes a doorbell stuck in a call, or talkback in the Dahua/Amcrest app; disables talking from Home Assistant)",
+                        "backchannel_stream": "Stream for two-way audio (talking from Home Assistant)"
                     },
                     "data_description": {
+                        "backchannel_stream": "Some Dahua cameras accept only one RTSP backchannel at a time. Choose a single stream (such as Sub stream only) so watching another stream live on a dashboard does not block talking.",
                         "manual_security_light": "Enable this if your camera has a working security light, but the integration did not create the Security Light entity.",
                         "manual_siren": "Enable this if your camera has a working siren, but the integration did not create the Siren entity."
                     }
@@ -879,6 +909,16 @@
             },
             "error": {
                 "channel_already_added": "That channel is already added to this recorder. Pick a channel index that is not in use."
+            }
+        }
+    },
+    "selector": {
+        "backchannel_stream": {
+            "options": {
+                "all": "All streams",
+                "main": "Main stream only",
+                "sub": "Sub stream only",
+                "sub_2": "Sub stream 2 only"
             }
         }
     }

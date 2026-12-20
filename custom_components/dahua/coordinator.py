@@ -53,8 +53,10 @@ from .client import (
 )
 from .late import async_notify_capability_discovered, async_notify_late_work_settled
 from .profile import (
+    DAY_NIGHT_SWITCH_PROFILES,
     PROFILE_MANAGEMENT_VALUES_BY_OPTION,
     ProfileScheduleTimes,
+    profile_switches_by_itself,
     resolve_profile_management_mode,
     resolve_profile_schedule_times,
     video_in_mode_channel_is_rejected,
@@ -137,7 +139,8 @@ from .host import (
     stream_lifetime,
 )
 from .illuminator_restore import IlluminatorRestoreStore, ChannelLightingSnapshotStore
-from .ivs import ivs_discovery_diagnostics, ivs_rule_index, ivs_rules_for_channel
+from .infrared import scheme_holding_infrared
+from .ivs import ivs_discovery_diagnostics, ivs_rules_for_channel
 from .model_profiles import is_sdt4e425
 from .vto import DahuaVTOClient
 
@@ -1056,6 +1059,18 @@ DOORBELL_STATE_EVENTS = {8: "DoorUnlocked", 9: "DoorUnlockFailed"}
 # their own. They are only reasons not to complain.
 DOORBELL_KNOWN_QUIET_STATES = frozenset({4, 5, 6, 7, 11})
 
+# Call states known not to be a ring on ONE model, keyed by the raw code that
+# carried them and the model that sent them. The values vary by model, which is
+# why these are not in the shared set above: there they would also silence the
+# warning for every other model sending the same number, and the warning is the
+# only way a doorbell that rings with it would ever be noticed.
+#
+# #1305: an AD110 on 1.000.00AC006.0.R (build 2020-09-22) sends BackKeyLight
+# State 15 each time the integration reconnects to it, with nobody at the
+# button. That report is the whole of what is known about 15, so it is quiet
+# for that code on that model and nowhere else.
+DOORBELL_MODEL_QUIET_STATES = {("BackKeyLight", "AD110"): frozenset({15})}
+
 
 def event_payload(event: dict) -> dict:
     """An event's payload object, whichever transport delivered it.
@@ -1403,6 +1418,11 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
     _last_face_data: dict = {}
     _face_listeners: tuple = ()
 
+    # The table the rule positions were last worked out from, what was asked of
+    # it, and the answer (#1294). Replaced whole, never changed in place, so the
+    # shared None is safe for the object.__new__ tests.
+    _ivs_positions_held: tuple | None = None
+
     # Which transport this channel's coaxial status is read over, and whether
     # the other one has been tried (#555). On the class for the reason above,
     # and per channel rather than per device on purpose: one recorder answers
@@ -1437,6 +1457,21 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
     # On the class as well as in __init__ because a great many tests build a
     # coordinator with object.__new__ and set only what they are about.
     _lighting_v2_samples: int = 0
+
+    # Whether the illumination modes in `data` were carried over from an earlier
+    # poll because this one could not read them. A flag rather than a count,
+    # because a camera can also have them read by the whole-table fetch, which
+    # never carries anything: False is the right answer there without it having
+    # to take part.
+    _lighting_scheme_carried: bool = False
+
+    # Whether this channel moves between its Day and Night profiles by itself,
+    # so that `_profile_mode` cannot be believed. Kept across a poll that could
+    # not read VideoInMode, as `_profile_mode` is.
+    _profile_switches_by_itself: bool = False
+
+    # One per channel, built on first use. See `illuminator_lock`.
+    _illuminator_locks: dict | None = None
 
     # Whether this device answered magicBox.getCPUUsage and getMemoryInfo at
     # setup. Both are RPC2 only with no CGI form, so a device with RPC2 off has
@@ -4176,6 +4211,9 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
                         self._channel,
                     ):
                         self._profile_mode = self.read_profile_mode(mode_data)
+                        self._profile_switches_by_itself = profile_switches_by_itself(
+                            mode_data, self._channel
+                        )
                     profile_capability_changed = self._observe_profile_management(
                         mode_data
                     )
@@ -5016,7 +5054,9 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
                             self._dahua_event_timestamp[event_key] = int(time.time())
                         else:
                             self._dahua_event_timestamp[event_key] = 0
-                            self._note_unknown_doorbell_state(numeric_state, state)
+                            self._note_unknown_doorbell_state(
+                                numeric_state, state, raw_code, event
+                            )
             else:
                 continue
 
@@ -5244,7 +5284,9 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
 
         return [code]
 
-    def _note_unknown_doorbell_state(self, numeric_state, raw_state) -> None:
+    def _note_unknown_doorbell_state(
+        self, numeric_state, raw_state, raw_code=None, event=None
+    ) -> None:
         """Say so, once, when a doorbell reports a call state we do not know.
 
         Only 1 and 2 count as ringing, and the comment beside that set has
@@ -5272,6 +5314,8 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
             # documented states that are not rings, which there is nothing to
             # report about.
             return
+        if self._doorbell_state_is_quiet_for_this_model(numeric_state, raw_code, event):
+            return
         # getattr, like the other per-coordinator state: plenty of tests build a
         # coordinator with object.__new__ and set only what they are about, and
         # a diagnostic must never be the thing that breaks one.
@@ -5292,6 +5336,36 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
             raw_state,
             ISSUE_URL,
         )
+
+    def _doorbell_state_is_quiet_for_this_model(
+        self, numeric_state, raw_code, event
+    ) -> bool:
+        """Whether this model is known to send this state, on this code, as
+        something other than a ring (DOORBELL_MODEL_QUIET_STATES).
+
+        The model is taken from both places it can be read: what the device
+        reported at setup, and the `deviceType` the doorbell listener puts on
+        each event it receives. #1305's event carried `deviceType: AD110`; what
+        that device answered at setup was not in the report, so either is
+        enough. Compared whole, not as a prefix, so a model nobody has measured
+        still warns.
+        """
+        if raw_code is None:
+            return False
+        # A tuple, not a set: `deviceType` is whatever the doorbell's type
+        # answer held, and a list or dict there is unhashable. Anything that
+        # is not text names no model and is passed over (review of #1306).
+        models = (
+            getattr(self, "model", None),
+            event.get("deviceType") if isinstance(event, dict) else None,
+        )
+        for model in models:
+            if not isinstance(model, str):
+                continue
+            quiet = DOORBELL_MODEL_QUIET_STATES.get((raw_code, model.strip().upper()))
+            if quiet and numeric_state in quiet:
+                return True
+        return False
 
     def event_is_momentary(self, event_name: str) -> bool:
         """Whether this event has ever arrived as a Pulse on this device.
@@ -6903,8 +6977,12 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         An empty title is ""; a missing row is None, so the entity can show
         unavailable rather than an invented blank title.
         """
-        titles = dahua_utils.parse_channel_titles(getattr(self, "data", None) or {})
-        return titles.get(self.get_channel())
+        # By name, not by searching: the entity reads this twice on every state
+        # write, and the table holds everything the poll read (#1294).
+        title = (getattr(self, "data", None) or {}).get(
+            CHANNEL_TITLE_KEY.format(self.get_channel())
+        )
+        return None if title is None else str(title).strip()
 
     def supports_custom_title(self) -> bool:
         """Whether this channel reported the custom title's text field."""
@@ -7604,8 +7682,11 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
     async def _async_fetch_channel_lighting_scheme(self) -> dict:
         """Keep only this channel's previous scene modes if its read fails."""
         try:
-            return await self.client.async_get_channel_lighting_scheme(self._channel)
+            scenes = await self.client.async_get_channel_lighting_scheme(self._channel)
+            self._lighting_scheme_carried = False
+            return scenes
         except Exception:
+            self._lighting_scheme_carried = True
             _LOGGER.debug("Could not read channel illumination modes", exc_info=True)
             prefix = "table.LightingScheme[%d][" % self._channel
             return {
@@ -7771,10 +7852,26 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         """Read the rule's current position; absent rules have unknown state."""
         table = self.data or {}
         name = "RemoteVideoAnalyseRule" if self.is_nvr_channel() else "VideoAnalyseRule"
-        index = ivs_rule_index(table, channel, rule_id, name)
+        index = self._ivs_positions(table, channel, name).get(str(rule_id))
         if index is None:
             return None
         return table[f"table.{name}[{channel}][{index}].Enable"] == "true"
+
+    def _ivs_positions(self, table: dict, channel: int, name: str) -> dict[str, int]:
+        """Where each rule on this channel sits in `table`, worked out once.
+
+        Every rule switch asks twice on every state write, and finding the rows
+        means going through the whole table, so a recorder's switches held up
+        the event loop (#1294). Each poll builds a new table, so the answer is
+        kept for as long as `table` is the same object. Only the positions are
+        kept: whether a rule is on is still read from the table itself.
+        """
+        held = self._ivs_positions_held
+        if held is None or held[0] is not table or held[1] != (channel, name):
+            rules = ivs_rules_for_channel(table, channel, name)
+            positions = {rule["id"]: rule["index"] for rule in rules}
+            held = self._ivs_positions_held = (table, (channel, name), positions)
+        return held[2]
 
     def is_smart_motion_detection_enabled(self) -> bool:
         """Returns true if smart motion detection is enabled"""
@@ -8256,8 +8353,22 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         )
 
     def is_infrared_light_on(self) -> bool:
-        """returns true if the infrared light is on"""
-        return self.get_infrared_mode() == "Manual"
+        """Whether the infrared light is held on by its own row.
+
+        `Manual`, and not while the camera's illumination mode has taken the
+        emitter. Under Smart Dual Light the row stores `Manual` and the camera
+        goes on deciding the emitter itself (#1094), so reporting on there is
+        the claim `is_illuminator_on` already refuses to make for the white
+        light. Judged on the scenes the poll holds, for the profile of the row
+        the mode is read from; a channel that reports no scenes is judged on
+        the mode alone, as it always was.
+        """
+        if self.get_infrared_mode() != "Manual":
+            return False
+        row = self.get_infrared_v2_row()
+        if row is None:
+            return True
+        return scheme_holding_infrared(self.data, self._channel, row[0]) is None
 
     def get_infrared_bank(self) -> str:
         """The brightness bank this channel's infrared emitter uses."""
@@ -8278,14 +8389,51 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
         """
         return self._lighting_v2_samples
 
+    def lighting_scheme_is_current(self) -> bool:
+        """Whether the illumination modes held came from the last refresh.
+
+        Not when that refresh failed, which leaves `data` as it was, nor when
+        its read of the modes failed and the previous ones were carried over.
+        An infrared write judges itself on them, and a mode from before the
+        write says nothing about whether the camera acted on it.
+        """
+        return self.last_update_success and not self._lighting_scheme_carried
+
     def get_infrared_v2_row(self):
         """(profile, index, bank) for infrared in Lighting_V2, or None.
 
         None means this channel has no v2 row and the v1 `Lighting` table is all
         there is. On the recorder this was measured on, the channels that do have
         one are writable through it while v1 is refused outright.
+
+        The Night row on a camera that switches profiles by itself. Which one is
+        live cannot be read there, and infrared is for the dark, when it is
+        Night (#1230).
         """
-        return infrared_v2_row(self.data, self._channel, self.get_profile_mode())
+        profile = (
+            DAY_NIGHT_SWITCH_PROFILES[0]
+            if self._profile_switches_by_itself
+            else self.get_profile_mode()
+        )
+        return infrared_v2_row(self.data, self._channel, profile)
+
+    def get_infrared_other_v2_rows(self) -> list:
+        """The rows an infrared write has to reach besides `get_infrared_v2_row`.
+
+        Empty everywhere but on a camera that switches between Day and Night by
+        itself. Either row may be the live one there and the camera does not say
+        which, so a write to one is a write the camera may be ignoring. Asking
+        for Off means off whichever it is on, now or after it next switches.
+        """
+        if not self._profile_switches_by_itself:
+            return []
+        rows = dict.fromkeys(
+            infrared_v2_row(self.data, self._channel, profile)
+            for profile in DAY_NIGHT_SWITCH_PROFILES
+        )
+        return [
+            row for row in rows if row is not None and row != self.get_infrared_v2_row()
+        ]
 
     def infrared_reads_lighting_v2(self) -> bool:
         """Whether this channel's infrared state should be *read* from Lighting_V2.
@@ -8382,6 +8530,46 @@ class DahuaDataUpdateCoordinator(DataUpdateCoordinator):
             self.get_profile_mode(),
             self.get_illuminator_index(),
         )
+
+    def illuminator_lock(self, channel: int | None = None) -> asyncio.Lock:
+        """Held by everything that changes this channel's white light.
+
+        Changing it takes several requests: two profiles on a camera that
+        switches between Day and Night by itself, and two tables for a press.
+        Two callers let in between each other's left Day off and Night on, with
+        both reported as done (review of #1281).
+
+        Here and not on the light, because the light is not the only caller. By
+        channel, because a coordinator can hold an entity on another: the
+        SDT4E425's second sensor.
+        """
+        if self._illuminator_locks is None:
+            self._illuminator_locks = {}
+        key = self._channel if channel is None else channel
+        return self._illuminator_locks.setdefault(key, asyncio.Lock())
+
+    def get_illuminator_other_row(self) -> tuple | None:
+        """(profile, index, bank) of a second row the white light has to reach.
+
+        None everywhere but on a camera that switches between Day and Night by
+        itself, where either may be live and it does not say which (#647). None
+        there too when the other profile serves no white light.
+        """
+        if not self._profile_switches_by_itself:
+            return None
+        profile = next(
+            other
+            for other in DAY_NIGHT_SWITCH_PROFILES
+            if other != str(self.get_profile_mode())
+        )
+        index = illuminator_light_index(self.data, self._channel, profile)
+        row = "table.Lighting_V2[{0}][{1}][{2}].".format(self._channel, profile, index)
+        if self.data.get(row + "Mode") is None:
+            return None
+        if self.data.get(row + "LightType") not in (None, WHITE_LIGHT):
+            return None
+        bank = illuminator_brightness_bank(self.data, self._channel, profile, index)
+        return profile, index, bank
 
     def is_illuminator_on(self) -> bool:
         """Return true if the illuminator light is on"""
